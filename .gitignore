@@ -19,6 +19,7 @@ coverage.html
 
 # Worktrees and IDE
 .worktrees/
+.superpowers/
 .idea/
 .vscode/
 *.swp

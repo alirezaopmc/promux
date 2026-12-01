@@ -18,6 +18,8 @@ import (
 	"github.com/alirezaopmc/promux/pkg/storage"
 )
 
+const maxLogLineBytes = 1024 * 1024 // 1 MiB
+
 var (
 	primeAllEligible = quota.PrimeAllEligibleWithFilter
 	logPrintf        = log.Printf
@@ -38,8 +40,6 @@ type LogWatcher struct {
 	mu            sync.Mutex
 }
 
-type WatcherEngine = LogWatcher
-
 func NewLogWatcher(storage *storage.StorageEngine, failover *failover.FailoverEngine, geminiHome string) *LogWatcher {
 	if geminiHome == "" && storage != nil {
 		geminiHome = storage.GeminiHome
@@ -52,8 +52,8 @@ func NewLogWatcher(storage *storage.StorageEngine, failover *failover.FailoverEn
 		Storage:       storage,
 		Failover:      failover,
 		GeminiHome:    geminiHome,
-		PollInterval:  1 * time.Second,
-		PrimeInterval: 60 * time.Second,
+		PollInterval:  config.DefaultPollInterval,
+		PrimeInterval: config.DefaultPrimeInterval,
 		offsets:       make(map[string]int64),
 		inodes:        make(map[string]uint64),
 		failedPrimes:  make(map[string]time.Time),
@@ -63,16 +63,6 @@ func NewLogWatcher(storage *storage.StorageEngine, failover *failover.FailoverEn
 	}
 	return w
 }
-
-func NewWatcher(geminiHome string, pollInterval time.Duration, autoPrime bool) *LogWatcher {
-	w := NewLogWatcher(nil, nil, geminiHome)
-	if pollInterval > 0 {
-		w.PollInterval = pollInterval
-	}
-	w.AutoPrime = autoPrime
-	return w
-}
-
 
 func (w *LogWatcher) GetLogFiles() []string {
 	if len(w.CustomLogs) > 0 {
@@ -155,8 +145,11 @@ func (w *LogWatcher) RunOnce() ([]LogMatch, error) {
 
 	var matches []LogMatch
 	files := w.GetLogFiles()
+	activeSet := make(map[string]struct{}, len(files))
 
 	for _, path := range files {
+		activeSet[path] = struct{}{}
+
 		fi, err := os.Stat(path)
 		if err != nil {
 			continue
@@ -174,50 +167,50 @@ func (w *LogWatcher) RunOnce() ([]LogMatch, error) {
 		}
 
 		if size == prevOffset {
+			w.offsets[path] = size
 			w.inodes[path] = ino
 			continue
 		}
 
 		f, err := os.Open(path)
 		if err != nil {
+			logPrintf("[watcher] Error opening %s: %v", path, err)
 			continue
 		}
 
 		if _, err := f.Seek(prevOffset, io.SeekStart); err != nil {
 			_ = f.Close()
+			logPrintf("[watcher] Error seeking %s: %v", path, err)
 			continue
 		}
 
 		scanner := bufio.NewScanner(f)
+		scanner.Buffer(make([]byte, 0, 64*1024), maxLogLineBytes)
 		for scanner.Scan() {
-			line := scanner.Text()
-
-			var pattern string
-			if config.IndividualQuotaRegex.MatchString(line) {
-				pattern = "INDIVIDUAL_QUOTA"
-			} else if config.ResourceExhaustedRegex.MatchString(line) {
-				pattern = "RESOURCE_EXHAUSTED"
-			} else if config.WeeklyQuotaRegex.MatchString(line) {
-				pattern = "WEEKLY_QUOTA"
-			}
-
-			if pattern != "" {
-				var hint string
-				if sub := config.ResetHintRegex.FindStringSubmatch(line); len(sub) > 1 {
-					hint = sub[1]
-				}
-				matches = append(matches, LogMatch{
-					Pattern:   pattern,
-					Line:      line,
-					ResetHint: hint,
-					FilePath:  path,
-				})
+			if m, matched := MatchQuotaLine(scanner.Text()); matched {
+				m.FilePath = path
+				matches = append(matches, m)
 			}
 		}
 
+		scanErr := scanner.Err()
 		_ = f.Close()
+
+		if scanErr != nil {
+			logPrintf("[watcher] Error scanning %s (offset not advanced): %v", path, scanErr)
+			continue
+		}
+
 		w.offsets[path] = size
 		w.inodes[path] = ino
+	}
+
+	// Prune deleted or rotated-out paths from tracking maps.
+	for path := range w.offsets {
+		if _, active := activeSet[path]; !active {
+			delete(w.offsets, path)
+			delete(w.inodes, path)
+		}
 	}
 
 	return matches, nil
@@ -264,18 +257,54 @@ func (w *LogWatcher) checkAutoPrime(ctx context.Context) {
 	}
 }
 
+func (w *LogWatcher) refreshActiveTokens(ctx context.Context) {
+	if w.Storage == nil {
+		return
+	}
+
+	var refreshedCLI string
+	active, err := w.Storage.GetActiveProfile()
+	if err != nil {
+		logPrintf("[token-refresh] Error loading active profile: %v", err)
+	} else if active != nil {
+		refreshedCLI = active.Name
+		refreshed, err := auth.RefreshAccountTokenWithContext(ctx, w.Storage, active.Name, false)
+		if err != nil {
+			logPrintf("[token-refresh] Error refreshing CLI active profile %s: %v", active.Name, err)
+		} else if refreshed {
+			logPrintf("[token-refresh] Proactively refreshed token for %s", active.Name)
+		}
+	}
+
+	hubActive, err := w.Storage.GetHubActiveProfile()
+	if err != nil {
+		logPrintf("[token-refresh] Error loading hub active profile: %v", err)
+	} else if hubActive != nil && hubActive.Name != refreshedCLI {
+		refreshed, err := auth.RefreshAccountTokenWithContext(ctx, w.Storage, hubActive.Name, false)
+		if err != nil {
+			logPrintf("[token-refresh] Error refreshing Hub active profile %s: %v", hubActive.Name, err)
+		} else if refreshed {
+			logPrintf("[token-refresh] Proactively refreshed Hub token for %s", hubActive.Name)
+		}
+	}
+}
+
 func (w *LogWatcher) RunForever(ctx context.Context, onMatch func(LogMatch)) error {
 	w.InitOffsets()
 
-	ticker := time.NewTicker(w.PollInterval)
+	pollInterval := w.PollInterval
+	if pollInterval <= 0 {
+		pollInterval = config.DefaultPollInterval
+	}
+	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
-	tokenCheckTicker := time.NewTicker(15 * time.Minute)
+	tokenCheckTicker := time.NewTicker(config.DefaultProactiveRefreshInterval)
 	defer tokenCheckTicker.Stop()
 
 	primeInterval := w.PrimeInterval
 	if primeInterval <= 0 {
-		primeInterval = 60 * time.Second
+		primeInterval = config.DefaultPrimeInterval
 	}
 	primeTicker := time.NewTicker(primeInterval)
 	defer primeTicker.Stop()
@@ -289,12 +318,7 @@ func (w *LogWatcher) RunForever(ctx context.Context, onMatch func(LogMatch)) err
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-tokenCheckTicker.C:
-			if w.Storage != nil {
-				active, _ := w.Storage.GetActiveProfile()
-				if active != nil {
-					_, _ = auth.RefreshAccountToken(w.Storage, active.Name, false)
-				}
-			}
+			w.refreshActiveTokens(ctx)
 		case <-primeTicker.C:
 			if w.AutoPrime {
 				w.checkAutoPrime(ctx)
@@ -302,6 +326,7 @@ func (w *LogWatcher) RunForever(ctx context.Context, onMatch func(LogMatch)) err
 		case <-ticker.C:
 			matches, err := w.RunOnce()
 			if err != nil {
+				logPrintf("[watcher] Error polling logs: %v", err)
 				continue
 			}
 
@@ -311,7 +336,12 @@ func (w *LogWatcher) RunForever(ctx context.Context, onMatch func(LogMatch)) err
 				}
 				if w.Failover != nil {
 					mins := ParseResetMinutes(m.ResetHint)
-					_, _ = w.Failover.RotateNext("reactive: "+m.Pattern, mins)
+					res, err := w.Failover.RotateNext("reactive: "+m.Pattern, mins)
+					if err != nil {
+						logPrintf("[failover] Rotation error: %v", err)
+					} else if res != nil && !res.Success {
+						logPrintf("[failover] Rotation skipped: %s", res.Reason)
+					}
 					break // break out of multiple matches in same tick
 				}
 			}

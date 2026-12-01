@@ -15,10 +15,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/alirezaopmc/promux/internal/fsutil"
 	"github.com/alirezaopmc/promux/pkg/config"
 	"github.com/alirezaopmc/promux/pkg/lock"
+	"github.com/alirezaopmc/promux/pkg/models"
 	"github.com/alirezaopmc/promux/pkg/storage"
 )
+
+const maxOAuthResponseBytes = 4 << 20 // 4 MiB
 
 type TokenRefreshResponse struct {
 	AccessToken  string  `json:"access_token"`
@@ -33,13 +37,26 @@ var (
 )
 
 func RefreshTokenNative(tokenPath string, tokenData RawTokenData) (string, bool, error) {
+	return RefreshTokenNativeWithContext(context.Background(), tokenPath, tokenData)
+}
+
+func RefreshTokenNativeWithContext(ctx context.Context, tokenPath string, tokenData RawTokenData) (string, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+
 	refToken := ExtractRefreshToken(tokenData)
 	if refToken == "" {
 		return "", false, errors.New("no refresh_token found in token data")
 	}
 
-	clientID := config.OAuthClientID()
-	clientSecret := config.OAuthClientSecret()
+	clientID, clientSecret, err := config.OAuthClientCredentials()
+	if err != nil {
+		return "", false, err
+	}
 
 	data := url.Values{}
 	data.Set("client_id", clientID)
@@ -47,14 +64,20 @@ func RefreshTokenNative(tokenPath string, tokenData RawTokenData) (string, bool,
 	data.Set("refresh_token", refToken)
 	data.Set("grant_type", "refresh_token")
 
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, config.OAuthTokenURL(), strings.NewReader(data.Encode()))
+	if err != nil {
+		return "", false, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
 	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.PostForm(config.OAuthTokenURL(), data)
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", false, err
 	}
 	defer resp.Body.Close()
 
-	bodyBytes, err := io.ReadAll(resp.Body)
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxOAuthResponseBytes))
 	if err != nil {
 		return "", false, err
 	}
@@ -98,113 +121,151 @@ func RefreshTokenNative(tokenPath string, tokenData RawTokenData) (string, bool,
 		}
 	}
 
-	// Write atomically back to tokenPath
-	tmpPath := tokenPath + ".tmp"
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
-	if err != nil {
-		return "", false, err
-	}
-
-	enc := json.NewEncoder(f)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(tokenData); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return "", false, err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", false, err
-	}
-
-	if err := os.Rename(tmpPath, tokenPath); err != nil {
+	if err := fsutil.WriteJSONAtomic(tokenPath, tokenData); err != nil {
 		return "", false, err
 	}
 
 	return res.AccessToken, false, nil
 }
 
-func SafeSyncLiveToVault(store *storage.StorageEngine, accountName string) {
-	fallbackRefreshMutex.Lock()
-	defer fallbackRefreshMutex.Unlock()
-
-	state, err := store.LoadState()
-	if err != nil || state.Active == nil || *state.Active != accountName {
-		return
+// SyncLiveToVaultLocked syncs the live CLI token into accountName's vault token when
+// state indicates accountName is active. Callers must hold store.LockFile.
+func SyncLiveToVaultLocked(store *storage.StorageEngine, state *models.State, accountName string) error {
+	if state == nil || state.Active == nil || *state.Active != accountName {
+		return nil
 	}
-	vaultToken := filepath.Join(store.AccountsDir, accountName, "antigravity-oauth-token")
-	_ = SyncActiveTokens(store.LiveToken, vaultToken)
+	return SyncActiveTokens(store.LiveToken, store.TokenPath(accountName))
 }
 
-func SafeSyncVaultToLive(store *storage.StorageEngine, accountName string) {
-	fallbackRefreshMutex.Lock()
-	defer fallbackRefreshMutex.Unlock()
-
-	state, err := store.LoadState()
-	if err != nil || state.Active == nil || *state.Active != accountName {
-		return
+// SyncVaultToLiveLocked syncs accountName's vault token into the live CLI token when
+// state indicates accountName is active. Callers must hold store.LockFile.
+func SyncVaultToLiveLocked(store *storage.StorageEngine, state *models.State, accountName string) error {
+	if state == nil || state.Active == nil || *state.Active != accountName {
+		return nil
 	}
-	vaultToken := filepath.Join(store.AccountsDir, accountName, "antigravity-oauth-token")
-	_ = SyncActiveTokens(vaultToken, store.LiveToken)
+	return syncActiveTokens(store.TokenPath(accountName), store.LiveToken, true)
 }
 
+// SyncLiveToVault acquires store.LockFile and syncs the live CLI token into accountName's vault token if active.
+func SyncLiveToVault(store *storage.StorageEngine, accountName string) error {
+	return SyncLiveToVaultWithContext(context.Background(), store, accountName)
+}
+
+// SyncLiveToVaultWithContext acquires store.LockFile honoring ctx and syncs the live CLI token
+// into accountName's vault token if active.
+func SyncLiveToVaultWithContext(ctx context.Context, store *storage.StorageEngine, accountName string) error {
+	if store == nil {
+		return errors.New("storage engine is required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return lock.WithLock(ctx, store.LockFile, config.DefaultLockTimeout, func() error {
+		state, err := store.LoadState()
+		if err != nil {
+			return err
+		}
+		return SyncLiveToVaultLocked(store, state, accountName)
+	})
+}
+
+// RefreshAccountToken renews the OAuth token for accountName under store.LockFile when expired or forced.
+// Callers must NOT hold store.LockFile when calling RefreshAccountToken.
 func RefreshAccountToken(store *storage.StorageEngine, accountName string, force bool) (bool, error) {
-	state, err := store.LoadState()
-	if err != nil {
+	return RefreshAccountTokenWithContext(context.Background(), store, accountName, force)
+}
+
+// RefreshAccountTokenWithContext renews the OAuth token for accountName under store.LockFile when
+// expired or forced, honoring ctx for lock acquisition and HTTP/CLI execution.
+// Callers must NOT hold store.LockFile when calling RefreshAccountTokenWithContext.
+func RefreshAccountTokenWithContext(ctx context.Context, store *storage.StorageEngine, accountName string, force bool) (bool, error) {
+	if store == nil {
+		return false, errors.New("storage engine is required")
+	}
+	if err := storage.ValidateProfileName(accountName); err != nil {
+		return false, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 
-	isActive := state.Active != nil && *state.Active == accountName
-	isHubActive := state.HubActive != nil && *state.HubActive == accountName
-	vaultToken := filepath.Join(store.AccountsDir, accountName, "antigravity-oauth-token")
-
-	if isActive {
-		SafeSyncLiveToVault(store, accountName)
-	}
-	if isHubActive {
-		if err := SyncHubToVaultIfSameAccount(config.HubLiveTokenFile(""), vaultToken); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: failed to sync hub token to vault for %s: %v\n", accountName, err)
-		}
-	}
-
-	tokenPath := vaultToken
-	data, err := ReadTokenData(tokenPath)
-	if err != nil {
-		return false, fmt.Errorf("failed to read token for %s: %w", accountName, err)
-	}
-
-	if !force && !IsTokenExpired(data, config.DefaultTokenExpiryBufferSeconds) {
-		return false, nil // Not expired, no refresh needed
-	}
-
-	_, revoked, nativeErr := RefreshTokenNative(tokenPath, data)
-	if revoked {
-		return false, ErrTokenRevoked
-	}
-	if nativeErr != nil {
-		// Tier 2 fallback: renew via headless agy CLI under storage file lock
-		if fallbackErr := RefreshTokenFallbackAgy(store, tokenPath); fallbackErr != nil {
-			return false, fmt.Errorf("native refresh failed (%v); fallback refresh failed: %w", nativeErr, fallbackErr)
-		}
-	}
-
-	// If active, sync vault back to live
-	if isActive {
-		SafeSyncVaultToLive(store, accountName)
-	}
-	if isHubActive {
-		if _, err := SyncVaultToHubToken(vaultToken, config.HubLiveTokenFile("")); err != nil {
-			return true, fmt.Errorf("failed to sync refreshed token to hub: %w", err)
-		}
-	}
-
-	return true, nil
-}
-
-func RefreshTokenFallbackAgy(store *storage.StorageEngine, tokenPath string) error {
 	fallbackRefreshMutex.Lock()
 	defer fallbackRefreshMutex.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+
+	var refreshed bool
+	lockCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+
+	err := lock.WithLock(lockCtx, store.LockFile, 45*time.Second, func() error {
+		state, err := store.LoadState()
+		if err != nil {
+			return err
+		}
+
+		isActive := state.Active != nil && *state.Active == accountName
+		isHubActive := state.HubActive != nil && *state.HubActive == accountName
+		vaultToken := store.TokenPath(accountName)
+
+		if isActive {
+			if err := SyncLiveToVaultLocked(store, state, accountName); err != nil {
+				return fmt.Errorf("failed to sync live token to vault for %s: %w", accountName, err)
+			}
+		}
+		if isHubActive {
+			if err := SyncHubToVaultIfSameAccount(config.HubLiveTokenFile(""), vaultToken); err != nil {
+				return fmt.Errorf("failed to sync hub token to vault for %s: %w", accountName, err)
+			}
+		}
+
+		data, err := ReadTokenData(vaultToken)
+		if err != nil {
+			return fmt.Errorf("failed to read token for %s: %w", accountName, err)
+		}
+
+		if !force && ExtractAccessToken(data) != "" && !IsTokenExpired(data, config.DefaultTokenExpiryBufferSeconds) {
+			refreshed = false
+			return nil
+		}
+
+		_, revoked, nativeErr := RefreshTokenNativeWithContext(lockCtx, vaultToken, data)
+		if revoked {
+			return ErrTokenRevoked
+		}
+		if nativeErr != nil {
+			if fallbackErr := refreshTokenFallbackAgyLocked(lockCtx, store, state, vaultToken); fallbackErr != nil {
+				return fmt.Errorf("native refresh failed (%v); fallback refresh failed: %w", nativeErr, fallbackErr)
+			}
+		}
+
+		if isActive {
+			if err := SyncVaultToLiveLocked(store, state, accountName); err != nil {
+				return fmt.Errorf("failed to sync refreshed token to live path: %w", err)
+			}
+		}
+		if isHubActive {
+			if _, err := SyncVaultToHubToken(vaultToken, config.HubLiveTokenFile("")); err != nil {
+				return fmt.Errorf("failed to sync refreshed token to hub: %w", err)
+			}
+		}
+
+		refreshed = true
+		return nil
+	})
+
+	return refreshed, err
+}
+
+func refreshTokenFallbackAgyLocked(ctx context.Context, store *storage.StorageEngine, state *models.State, tokenPath string) error {
 	agyPath, err := exec.LookPath("agy")
 	if err != nil {
 		return fmt.Errorf("agy CLI not found in PATH: %w", err)
@@ -214,118 +275,120 @@ func RefreshTokenFallbackAgy(store *storage.StorageEngine, tokenPath string) err
 		return fmt.Errorf("token file does not exist: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	oldData, err := ReadTokenData(tokenPath)
+	if err != nil {
+		return fmt.Errorf("failed to read token file: %w", err)
+	}
+	oldAcc := ExtractAccessToken(oldData)
+	oldExp := ExtractExpiry(oldData)
 
-	return lock.WithLock(ctx, store.LockFile, 30*time.Second, func() error {
-		oldData, _ := ReadTokenData(tokenPath)
-		oldAcc := ExtractAccessToken(oldData)
-		oldExp := ExtractExpiry(oldData)
+	absTokenPath, _ := filepath.Abs(tokenPath)
+	absLiveToken, _ := filepath.Abs(store.LiveToken)
 
-		absTokenPath, _ := filepath.Abs(tokenPath)
-		absLiveToken, _ := filepath.Abs(store.LiveToken)
-
-		isActiveProfile := false
-		if state, err := store.LoadState(); err == nil && state.Active != nil {
-			activeVault := filepath.Join(store.AccountsDir, *state.Active, "antigravity-oauth-token")
-			absActiveVault, _ := filepath.Abs(activeVault)
-			if absTokenPath == absActiveVault || absTokenPath == absLiveToken {
-				isActiveProfile = true
-			}
+	isActiveProfile := false
+	if state != nil && state.Active != nil {
+		activeVault := store.TokenPath(*state.Active)
+		absActiveVault, _ := filepath.Abs(activeVault)
+		if absTokenPath == absActiveVault || absTokenPath == absLiveToken {
+			isActiveProfile = true
 		}
+	}
 
-		if isActiveProfile {
-			if absTokenPath != absLiveToken {
-				tmpLive := filepath.Join(filepath.Dir(store.LiveToken), fmt.Sprintf(".tmp_live_%d", os.Getpid()))
-				if err := copyFile(tokenPath, tmpLive); err == nil {
-					_ = os.Rename(tmpLive, store.LiveToken)
-				}
-			}
-
-			cmd := exec.CommandContext(ctx, agyPath, "models")
-			_ = cmd.Run()
-
-			newData, _ := ReadTokenData(store.LiveToken)
-			newAcc := ExtractAccessToken(newData)
-			newExp := ExtractExpiry(newData)
-			if newAcc != "" && (oldAcc == "" || newAcc != oldAcc || newExp != oldExp) {
-				if absTokenPath != absLiveToken {
-					tmpVault := tokenPath + fmt.Sprintf(".tmp_%d", os.Getpid())
-					if err := copyFile(store.LiveToken, tmpVault); err == nil {
-						_ = os.Rename(tmpVault, tokenPath)
-					}
-				}
-				return nil
-			}
-			return errors.New("headless agy execution did not renew live token")
-		}
-
-		_ = os.MkdirAll(filepath.Dir(store.LiveToken), 0755)
-		backupPath := store.LiveToken + fmt.Sprintf(".fallback_bak_%d", os.Getpid())
-		liveExisted := false
-		if _, err := os.Stat(store.LiveToken); err == nil {
-			liveExisted = true
-			if err := copyFile(store.LiveToken, backupPath); err != nil {
-				return fmt.Errorf("failed to backup live token: %w", err)
-			}
-		}
-
-		defer func() {
-			if liveExisted {
-				_ = os.Rename(backupPath, store.LiveToken)
-			} else {
-				_ = os.Remove(store.LiveToken)
-				_ = os.Remove(backupPath)
-			}
-		}()
-
-		// Copy tokenPath into liveToken
-		tmpLive := filepath.Join(filepath.Dir(store.LiveToken), fmt.Sprintf(".tmp_live_%d", os.Getpid()))
-		if err := copyFile(tokenPath, tmpLive); err != nil {
-			return fmt.Errorf("failed to copy token to temp live: %w", err)
-		}
-		if err := os.Rename(tmpLive, store.LiveToken); err != nil {
-			return fmt.Errorf("failed to stage live token: %w", err)
-		}
-
-		// Run headless agy
-		cmd := exec.CommandContext(ctx, agyPath, "models")
-		_ = cmd.Run()
-
-		newData, err := ReadTokenData(store.LiveToken)
-		if err != nil {
-			return fmt.Errorf("failed to read renewed live token: %w", err)
-		}
-		newAcc := ExtractAccessToken(newData)
-		newExp := ExtractExpiry(newData)
-		if newAcc == "" || (newAcc == oldAcc && newExp == oldExp) {
-			return errors.New("headless agy execution did not renew token")
-		}
-
-		// Copy renewed token back to tokenPath
-		tmpVault := tokenPath + fmt.Sprintf(".tmp_%d", os.Getpid())
-		if err := copyFile(store.LiveToken, tmpVault); err != nil {
-			return fmt.Errorf("failed to save renewed token: %w", err)
-		}
-		return os.Rename(tmpVault, tokenPath)
-	})
+	if isActiveProfile {
+		return refreshActiveProfileWithAgy(ctx, agyPath, store.LiveToken, tokenPath, absTokenPath, absLiveToken, oldAcc, oldExp)
+	}
+	return refreshStandbyProfileWithAgy(ctx, agyPath, store.LiveToken, tokenPath, oldAcc, oldExp)
 }
 
-func copyFile(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
+func refreshActiveProfileWithAgy(ctx context.Context, agyPath, liveToken, tokenPath, absTokenPath, absLiveToken, oldAcc, oldExp string) error {
+	if absTokenPath != absLiveToken {
+		if err := fsutil.CopyFileAtomic(tokenPath, liveToken); err != nil {
+			return fmt.Errorf("failed to stage live token: %w", err)
+		}
 	}
-	defer in.Close()
 
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	defer out.Close()
+	cmd := exec.CommandContext(ctx, agyPath, "models")
+	runOut, runErr := cmd.CombinedOutput()
 
-	if _, err := io.Copy(out, in); err != nil {
-		return err
+	newData, err := ReadTokenData(liveToken)
+	if err != nil {
+		if runErr != nil {
+			return fmt.Errorf("headless agy failed (%v: %s): %w", runErr, strings.TrimSpace(string(runOut)), err)
+		}
+		return fmt.Errorf("failed to read renewed live token: %w", err)
 	}
-	return out.Sync()
+	newAcc := ExtractAccessToken(newData)
+	newExp := ExtractExpiry(newData)
+	if newAcc != "" && (oldAcc == "" || newAcc != oldAcc || newExp != oldExp) {
+		if absTokenPath != absLiveToken {
+			if err := fsutil.CopyFileAtomic(liveToken, tokenPath); err != nil {
+				return fmt.Errorf("failed to sync renewed token to vault: %w", err)
+			}
+		}
+		return nil
+	}
+	if runErr != nil {
+		return fmt.Errorf("headless agy execution failed (%v): %s", runErr, strings.TrimSpace(string(runOut)))
+	}
+	return errors.New("headless agy execution did not renew live token")
+}
+
+func refreshStandbyProfileWithAgy(ctx context.Context, agyPath, liveToken, tokenPath, oldAcc, oldExp string) error {
+	if err := fsutil.EnsurePrivateDir(filepath.Dir(liveToken)); err != nil {
+		return fmt.Errorf("failed to create live token directory: %w", err)
+	}
+
+	backupPath := liveToken + fmt.Sprintf(".fallback_bak_%d_%d", os.Getpid(), time.Now().UnixNano())
+	liveExisted := false
+	if _, err := os.Stat(liveToken); err == nil {
+		liveExisted = true
+		if err := fsutil.CopyFileAtomic(liveToken, backupPath); err != nil {
+			return fmt.Errorf("failed to backup live token: %w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("failed to stat live token %s: %w", liveToken, err)
+	}
+
+	defer func() {
+		if liveExisted {
+			if err := os.Rename(backupPath, liveToken); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: failed to restore live token backup %s: %v\n", backupPath, err)
+			}
+		} else {
+			if err := os.Remove(liveToken); err != nil && !errors.Is(err, os.ErrNotExist) {
+				fmt.Fprintf(os.Stderr, "warning: failed to remove staged live token %s: %v\n", liveToken, err)
+			}
+			if err := os.Remove(backupPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				fmt.Fprintf(os.Stderr, "warning: failed to remove backup token %s: %v\n", backupPath, err)
+			}
+		}
+	}()
+
+	if err := fsutil.CopyFileAtomic(tokenPath, liveToken); err != nil {
+		return fmt.Errorf("failed to stage live token: %w", err)
+	}
+
+	cmd := exec.CommandContext(ctx, agyPath, "models")
+	runOut, runErr := cmd.CombinedOutput()
+
+	newData, err := ReadTokenData(liveToken)
+	if err != nil {
+		if runErr != nil {
+			return fmt.Errorf("headless agy failed (%v: %s): %w", runErr, strings.TrimSpace(string(runOut)), err)
+		}
+		return fmt.Errorf("failed to read renewed live token: %w", err)
+	}
+	newAcc := ExtractAccessToken(newData)
+	newExp := ExtractExpiry(newData)
+	if newAcc == "" || (newAcc == oldAcc && newExp == oldExp) {
+		if runErr != nil {
+			return fmt.Errorf("headless agy execution failed (%v): %s", runErr, strings.TrimSpace(string(runOut)))
+		}
+		return errors.New("headless agy execution did not renew token")
+	}
+
+	if err := fsutil.CopyFileAtomic(liveToken, tokenPath); err != nil {
+		return fmt.Errorf("failed to save renewed token: %w", err)
+	}
+	return nil
 }

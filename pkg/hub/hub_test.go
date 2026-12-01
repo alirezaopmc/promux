@@ -82,6 +82,8 @@ func TestHubSwitchRefreshesExpiredTokenAndPreservesWriterID(t *testing.T) {
 	}))
 	defer mockOAuth.Close()
 	t.Setenv("PROMUX_OAUTH_TOKEN_URL", mockOAuth.URL)
+	t.Setenv("PROMUX_OAUTH_CLIENT_ID", "test-client-id")
+	t.Setenv("PROMUX_OAUTH_CLIENT_SECRET", "test-client-secret")
 
 	store, _, hubTokenPath, _ := setupHubTestEnv(t)
 
@@ -191,6 +193,8 @@ func TestHubSwitchFailedRefreshDoesNotMutateStateOrHubToken(t *testing.T) {
 	}))
 	defer mockOAuth.Close()
 	t.Setenv("PROMUX_OAUTH_TOKEN_URL", mockOAuth.URL)
+	t.Setenv("PROMUX_OAUTH_CLIENT_ID", "test-client-id")
+	t.Setenv("PROMUX_OAUTH_CLIENT_SECRET", "test-client-secret")
 
 	store, _, hubTokenPath, _ := setupHubTestEnv(t)
 
@@ -378,6 +382,8 @@ func TestHubRotateNextRefreshesExpiredCandidateAndLeavesCooldownUntouchedOnFailu
 	}))
 	defer mockOAuth.Close()
 	t.Setenv("PROMUX_OAUTH_TOKEN_URL", mockOAuth.URL)
+	t.Setenv("PROMUX_OAUTH_CLIENT_ID", "test-client-id")
+	t.Setenv("PROMUX_OAUTH_CLIENT_SECRET", "test-client-secret")
 
 	store, _, hubTokenPath, _ := setupHubTestEnv(t)
 	future := time.Now().UTC().Add(2 * time.Hour)
@@ -574,5 +580,284 @@ func TestHubStatusAndSwitchWithDaemonRestart(t *testing.T) {
 	}
 	if !swRes.Restart.NeedsReconnect {
 		t.Fatalf("expected NeedsReconnect=true when helper did not respawn, got %+v", swRes.Restart)
+	}
+}
+
+func TestHubSwitchBothSingleRefreshAndRollbackOnFailure(t *testing.T) {
+	refreshHits := 0
+	mockOAuth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		refreshHits++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "beta-refreshed-acc",
+			"expires_in":   3600,
+		})
+	}))
+	defer mockOAuth.Close()
+	t.Setenv("PROMUX_OAUTH_TOKEN_URL", mockOAuth.URL)
+	t.Setenv("PROMUX_OAUTH_CLIENT_ID", "test-client-id")
+	t.Setenv("PROMUX_OAUTH_CLIENT_SECRET", "test-client-secret")
+
+	store, _, hubTokenPath, _ := setupHubTestEnv(t)
+	future := time.Now().UTC().Add(2 * time.Hour)
+	expired := time.Now().UTC().Add(-1 * time.Hour)
+
+	if _, err := store.SaveProfileFromTokenBytes("alpha", makeTestTokenJSON(t, "alpha-acc", "alpha-ref", "a@example.com", future, ""), nil, nil, "STANDARD", true, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(store.LiveToken), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(store.LiveToken, makeTestTokenJSON(t, "alpha-acc", "alpha-ref", "a@example.com", future, ""), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveProfileFromTokenBytes("beta", makeTestTokenJSON(t, "beta-old-acc", "beta-ref", "b@example.com", expired, ""), nil, nil, "STANDARD", false, false); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := SwitchBoth(context.Background(), store, "beta", RestartOptions{NoRestart: true})
+	if err != nil {
+		t.Fatalf("SwitchBoth failed: %v", err)
+	}
+	if refreshHits != 1 {
+		t.Fatalf("expected exactly 1 OAuth refresh call (no double refresh), got %d", refreshHits)
+	}
+	if !res.Refreshed || res.Profile != "beta" {
+		t.Fatalf("unexpected SwitchResult: %+v", res)
+	}
+	state, _ := store.LoadState()
+	if state.Active == nil || *state.Active != "beta" || state.HubActive == nil || *state.HubActive != "beta" {
+		t.Fatalf("expected both Active and HubActive to be beta, got active=%v hub=%v", state.Active, state.HubActive)
+	}
+
+	// Now force Hub token write failure (make hubTokenPath an existing directory) and verify CLI state + live token roll back!
+	badHubPath := filepath.Join(t.TempDir(), "dir-blocking-file")
+	if err := os.MkdirAll(badHubPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PROMUX_HUB_TOKEN_FILE", badHubPath)
+	_ = hubTokenPath
+
+	if _, err := SwitchBoth(context.Background(), store, "alpha", RestartOptions{NoRestart: true}); err == nil {
+		t.Fatal("expected SwitchBoth to fail when Hub token path is unwritable")
+	}
+
+	state, _ = store.LoadState()
+	if state.Active == nil || *state.Active != "beta" {
+		t.Fatalf("expected CLI Active rolled back to beta on hub switch failure, got %v", state.Active)
+	}
+	if state.HubActive == nil || *state.HubActive != "beta" {
+		t.Fatalf("expected HubActive to remain beta, got %v", state.HubActive)
+	}
+	liveData, err := auth.ReadTokenData(store.LiveToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := auth.ExtractAccessToken(liveData); got != "beta-refreshed-acc" {
+		t.Fatalf("expected CLI live token rolled back to beta-refreshed-acc, got %q", got)
+	}
+}
+
+func TestHubRotateBothPreFlightRefreshHubOnlyAndRollback(t *testing.T) {
+	refreshHits := 0
+	failRefresh := false
+	mockOAuth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		refreshHits++
+		if failRefresh {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid_grant"})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "beta-refreshed-acc",
+			"expires_in":   3600,
+		})
+	}))
+	defer mockOAuth.Close()
+	t.Setenv("PROMUX_OAUTH_TOKEN_URL", mockOAuth.URL)
+	t.Setenv("PROMUX_OAUTH_CLIENT_ID", "test-client-id")
+	t.Setenv("PROMUX_OAUTH_CLIENT_SECRET", "test-client-secret")
+
+	store, _, hubTokenPath, _ := setupHubTestEnv(t)
+	future := time.Now().UTC().Add(2 * time.Hour)
+	expired := time.Now().UTC().Add(-1 * time.Hour)
+
+	// 1. Hub-only vault (state.Active == nil, state.HubActive == "alpha") with expired candidate "beta"
+	if _, err := store.SaveProfileFromTokenBytes("alpha", makeTestTokenJSON(t, "alpha-acc", "alpha-ref", "a@example.com", future, ""), nil, nil, "STANDARD", false, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveProfileFromTokenBytes("beta", makeTestTokenJSON(t, "beta-old-acc", "beta-ref", "b@example.com", expired, ""), nil, nil, "STANDARD", false, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(hubTokenPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hubTokenPath, makeTestTokenJSON(t, "alpha-acc", "alpha-ref", "a@example.com", future, "w-both"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-flight refresh failure leaves state, live tokens, and alpha cooldown untouched
+	failRefresh = true
+	if _, err := RotateBoth(context.Background(), store, "quota", 30, RestartOptions{NoRestart: true}); !errors.Is(err, auth.ErrTokenRevoked) {
+		t.Fatalf("expected ErrTokenRevoked, got %v", err)
+	}
+	state, _ := store.LoadState()
+	if state.Active != nil || state.HubActive == nil || *state.HubActive != "alpha" {
+		t.Fatalf("expected Active=nil and HubActive=alpha untouched, got active=%v hub=%v", state.Active, state.HubActive)
+	}
+	if state.Accounts["alpha"].CooldownUntil != nil {
+		t.Fatalf("expected alpha CooldownUntil nil after failed pre-flight refresh, got %v", state.Accounts["alpha"].CooldownUntil)
+	}
+
+	// Once refresh succeeds, RotateBoth switches both CLI & Hub to beta and puts alpha on cooldown!
+	failRefresh = false
+	res, err := RotateBoth(context.Background(), store, "quota", 30, RestartOptions{NoRestart: true})
+	if err != nil {
+		t.Fatalf("RotateBoth failed: %v", err)
+	}
+	if !res.Success || res.FromAccount == nil || *res.FromAccount != "alpha" || res.ToAccount == nil || *res.ToAccount != "beta" {
+		t.Fatalf("unexpected RotateBothResult: %+v", res.RotationResult)
+	}
+	if res.Hub == nil || !res.Hub.Refreshed || res.Hub.Profile != "beta" || res.Hub.WriterID != "w-both" {
+		t.Fatalf("unexpected Hub result: %+v", res.Hub)
+	}
+	if refreshHits != 2 {
+		t.Fatalf("expected 2 total OAuth hits (1 failed + 1 success, no double refresh), got %d", refreshHits)
+	}
+
+	state, _ = store.LoadState()
+	if state.Active == nil || *state.Active != "beta" || state.HubActive == nil || *state.HubActive != "beta" {
+		t.Fatalf("expected both Active and HubActive to be beta, got active=%v hub=%v", state.Active, state.HubActive)
+	}
+	if st := state.Accounts["alpha"].State(time.Now().UTC()); st != models.StateCooldown {
+		t.Fatalf("expected previous HubActive alpha in cooldown, got %s", st)
+	}
+
+	// 2. Rollback when Hub token write fails: clear alpha cooldown first, make hubTokenPath a directory
+	if err := store.Transaction(context.Background(), func(s *models.State) error {
+		s.Accounts["alpha"].CooldownUntil = nil
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	badHubPath := filepath.Join(t.TempDir(), "dir-blocking-file")
+	if err := os.MkdirAll(badHubPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PROMUX_HUB_TOKEN_FILE", badHubPath)
+
+	if _, err := RotateBoth(context.Background(), store, "quota", 30, RestartOptions{NoRestart: true}); err == nil {
+		t.Fatal("expected RotateBoth to fail when Hub token path is unwritable")
+	}
+	state, _ = store.LoadState()
+	if state.Active == nil || *state.Active != "beta" || state.HubActive == nil || *state.HubActive != "beta" {
+		t.Fatalf("expected both Active and HubActive rolled back to beta, got active=%v hub=%v", state.Active, state.HubActive)
+	}
+	if state.Accounts["beta"].CooldownUntil != nil {
+		t.Fatalf("expected beta CooldownUntil rolled back to nil on Hub failure, got %v", state.Accounts["beta"].CooldownUntil)
+	}
+	liveData, err := auth.ReadTokenData(store.LiveToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := auth.ExtractAccessToken(liveData); got != "beta-refreshed-acc" {
+		t.Fatalf("expected CLI live token rolled back to beta-refreshed-acc, got %q", got)
+	}
+}
+
+func TestHubRotateCooldownAlignedWhenNoStandbyExistsAndNilMetaSafe(t *testing.T) {
+	store, _, _, _ := setupHubTestEnv(t)
+	future := time.Now().UTC().Add(2 * time.Hour)
+
+	if _, err := store.SaveProfileFromTokenBytes("solo", makeTestTokenJSON(t, "solo-acc", "solo-ref", "solo@example.com", future, ""), nil, nil, "STANDARD", true, true); err != nil {
+		t.Fatal(err)
+	}
+	// Inject a nil AccountMeta entry in state.Accounts to ensure Hub paths ignore it safely.
+	if err := store.Transaction(context.Background(), func(s *models.State) error {
+		s.Accounts["ghost"] = nil
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := Switch(context.Background(), store, "ghost", RestartOptions{NoRestart: true}); !errors.Is(err, storage.ErrAccountNotFound) {
+		t.Fatalf("expected ErrAccountNotFound switching to nil AccountMeta, got %v", err)
+	}
+
+	before := time.Now().UTC()
+	hubRes, err := RotateNext(context.Background(), store, "quota", 15, RestartOptions{NoRestart: true})
+	if err != nil {
+		t.Fatalf("RotateNext (no standby) failed: %v", err)
+	}
+	if hubRes.Success || hubRes.CooldownUntil == nil || hubRes.CooldownUntil.Before(before.Add(14*time.Minute)) {
+		t.Fatalf("expected CooldownUntil ~15m on no-standby Hub RotateNext, got %+v", hubRes)
+	}
+	state, _ := store.LoadState()
+	if state.Accounts["solo"].CooldownUntil == nil {
+		t.Fatalf("expected solo CooldownUntil persisted by Hub RotateNext")
+	}
+
+	// Reset solo cooldown and test RotateBoth no-standby cooldown alignment
+	if err := store.Transaction(context.Background(), func(s *models.State) error {
+		s.Accounts["solo"].CooldownUntil = nil
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bothRes, err := RotateBoth(context.Background(), store, "quota", 20, RestartOptions{NoRestart: true})
+	if err != nil {
+		t.Fatalf("RotateBoth (no standby) failed: %v", err)
+	}
+	if bothRes.Success || bothRes.CooldownUntil == nil || bothRes.CooldownUntil.Before(before.Add(19*time.Minute)) {
+		t.Fatalf("expected CooldownUntil ~20m on no-standby RotateBoth, got %+v", bothRes.RotationResult)
+	}
+	state, _ = store.LoadState()
+	if state.Accounts["solo"].CooldownUntil == nil {
+		t.Fatalf("expected solo CooldownUntil persisted by RotateBoth")
+	}
+
+	// If Active/HubActive points to a nil AccountMeta entry and no standby exists, CooldownUntil is nil (nothing persisted)
+	if err := store.Transaction(context.Background(), func(s *models.State) error {
+		ghost := "ghost"
+		s.Active = &ghost
+		s.HubActive = &ghost
+		s.Accounts["solo"].Enabled = false
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nilTargetRes, err := RotateBoth(context.Background(), store, "quota", 15, RestartOptions{NoRestart: true})
+	if err != nil {
+		t.Fatalf("RotateBoth with nil active AccountMeta failed: %v", err)
+	}
+	if nilTargetRes.Success || nilTargetRes.CooldownUntil != nil {
+		t.Fatalf("expected Success=false and nil CooldownUntil for nil active AccountMeta, got %+v", nilTargetRes.RotationResult)
+	}
+}
+
+func TestEnsureVaultTokenFresh(t *testing.T) {
+	store, _, _, _ := setupHubTestEnv(t)
+	future := time.Now().UTC().Add(2 * time.Hour)
+	email := "fresh@example.com"
+
+	if _, err := store.SaveProfileFromTokenBytes(
+		"fresh",
+		makeTestTokenJSON(t, "fresh-acc", "fresh-ref", email, future, ""),
+		&email, nil, "STANDARD", false, false,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	path, refreshed, err := EnsureVaultTokenFresh(store, "fresh")
+	if err != nil {
+		t.Fatalf("EnsureVaultTokenFresh failed: %v", err)
+	}
+	if path != store.TokenPath("fresh") || refreshed {
+		t.Fatalf("expected path=%s refreshed=false, got path=%s refreshed=%v", store.TokenPath("fresh"), path, refreshed)
+	}
+
+	if _, _, err := EnsureVaultTokenFresh(store, "missing"); !errors.Is(err, storage.ErrAccountNotFound) {
+		t.Fatalf("expected ErrAccountNotFound for missing profile, got %v", err)
 	}
 }

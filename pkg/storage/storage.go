@@ -5,23 +5,48 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
+	"unicode"
 
+	"github.com/alirezaopmc/promux/internal/fsutil"
 	"github.com/alirezaopmc/promux/pkg/config"
 	"github.com/alirezaopmc/promux/pkg/lock"
 	"github.com/alirezaopmc/promux/pkg/models"
 )
 
 var (
-	ErrAccountNotFound   = errors.New("account not found")
-	ErrLiveTokenNotFound = errors.New("live token not found")
-	ErrSrcTokenNotFound  = errors.New("source token not found")
+	ErrAccountNotFound    = errors.New("account not found")
+	ErrLiveTokenNotFound  = errors.New("live token not found")
+	ErrSrcTokenNotFound   = errors.New("source token not found")
+	ErrInvalidProfileName = errors.New("invalid profile name")
 )
 
 type txContextKey struct{}
+
+// ValidateProfileName ensures a profile name is safe for use as a directory component and CLI argument.
+func ValidateProfileName(name string) error {
+	if name == "" || name == "." || name == ".." {
+		return fmt.Errorf("%w %q: must not be empty, '.', or '..'", ErrInvalidProfileName, name)
+	}
+	if len(name) > 128 {
+		return fmt.Errorf("%w %q: exceeds 128 characters", ErrInvalidProfileName, name)
+	}
+	if strings.HasPrefix(name, "-") || strings.HasPrefix(name, ".") {
+		return fmt.Errorf("%w %q: must not start with '-' or '.'", ErrInvalidProfileName, name)
+	}
+	if strings.ContainsAny(name, "/\\") || strings.Contains(name, "..") {
+		return fmt.Errorf("%w %q: must not contain path separators or '..'", ErrInvalidProfileName, name)
+	}
+	for _, r := range name {
+		if r == 0 || unicode.IsControl(r) || unicode.IsSpace(r) {
+			return fmt.Errorf("%w %q: must not contain whitespace or control characters", ErrInvalidProfileName, name)
+		}
+	}
+	return nil
+}
 
 type StorageEngine struct {
 	Home        string
@@ -50,104 +75,23 @@ func New(promuxHome, geminiHome string) *StorageEngine {
 	}
 }
 
-func (s *StorageEngine) atomicWriteJSON(targetPath string, data any) error {
-	if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
-		return err
-	}
-
-	tmpPath := targetPath + ".tmp"
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-
-	enc := json.NewEncoder(f)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-
-	return os.Rename(tmpPath, targetPath)
-}
-
-func (s *StorageEngine) atomicCopyFile(src, dst string) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
-		return err
-	}
-
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-
-	tmpPath := dst + ".tmp"
-	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-
-	return os.Rename(tmpPath, dst)
-}
-
-func (s *StorageEngine) atomicWriteBytes(targetPath string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
-		return err
-	}
-
-	tmpPath := targetPath + ".tmp"
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-
-	return os.Rename(tmpPath, targetPath)
+// TokenPath returns the vaulted OAuth token path for the given profile name.
+func (s *StorageEngine) TokenPath(name string) string {
+	return filepath.Join(s.AccountsDir, name, "antigravity-oauth-token")
 }
 
 func (s *StorageEngine) LoadState() (*models.State, error) {
-	if _, err := os.Stat(s.StateFile); os.IsNotExist(err) {
-		return models.NewState(), nil
-	}
-
 	data, err := os.ReadFile(s.StateFile)
 	if err != nil {
-		return models.NewState(), nil
+		if errors.Is(err, os.ErrNotExist) {
+			return models.NewState(), nil
+		}
+		return nil, fmt.Errorf("failed to read state file %s: %w", s.StateFile, err)
 	}
 
 	state := models.NewState()
 	if err := json.Unmarshal(data, state); err != nil {
-		return models.NewState(), nil
+		return nil, fmt.Errorf("failed to parse state file %s: %w", s.StateFile, err)
 	}
 	if state.Accounts == nil {
 		state.Accounts = make(map[string]*models.AccountMeta)
@@ -155,30 +99,9 @@ func (s *StorageEngine) LoadState() (*models.State, error) {
 	return state, nil
 }
 
-func (s *StorageEngine) SaveState(state *models.State) error {
-	return lock.WithLock(context.Background(), s.LockFile, config.DefaultLockTimeout, func() error {
-		return s.atomicWriteJSON(s.StateFile, state)
-	})
-}
-
 func (s *StorageEngine) Transaction(ctx context.Context, fn func(state *models.State) error) error {
-	if txState, ok := ctx.Value(txContextKey{}).(*models.State); ok {
-		return fn(txState)
-	}
-
-	return lock.WithLock(ctx, s.LockFile, config.DefaultLockTimeout, func() error {
-		state, err := s.LoadState()
-		if err != nil {
-			return err
-		}
-
-		txCtx := context.WithValue(ctx, txContextKey{}, state)
-		if err := fn(state); err != nil {
-			return err
-		}
-
-		_ = txCtx
-		return s.atomicWriteJSON(s.StateFile, state)
+	return s.TransactionWithContext(ctx, func(_ context.Context, state *models.State) error {
+		return fn(state)
 	})
 }
 
@@ -198,13 +121,19 @@ func (s *StorageEngine) TransactionWithContext(ctx context.Context, fn func(txCt
 			return err
 		}
 
-		return s.atomicWriteJSON(s.StateFile, state)
+		return fsutil.WriteJSONAtomic(s.StateFile, state)
 	})
 }
 
 func (s *StorageEngine) SaveProfile(name string, email, projectID *string, planType string) (*models.AccountMeta, error) {
-	if _, err := os.Stat(s.LiveToken); os.IsNotExist(err) {
-		return nil, fmt.Errorf("%w at %s", ErrLiveTokenNotFound, s.LiveToken)
+	if err := ValidateProfileName(name); err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(s.LiveToken); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w at %s", ErrLiveTokenNotFound, s.LiveToken)
+		}
+		return nil, fmt.Errorf("failed to stat live token at %s: %w", s.LiveToken, err)
 	}
 
 	if planType == "" {
@@ -214,10 +143,9 @@ func (s *StorageEngine) SaveProfile(name string, email, projectID *string, planT
 	var savedAcct *models.AccountMeta
 
 	err := s.Transaction(context.Background(), func(state *models.State) error {
-		acctDir := filepath.Join(s.AccountsDir, name)
-		destToken := filepath.Join(acctDir, "antigravity-oauth-token")
+		destToken := s.TokenPath(name)
 
-		if err := s.atomicCopyFile(s.LiveToken, destToken); err != nil {
+		if err := fsutil.CopyFileAtomic(s.LiveToken, destToken); err != nil {
 			return fmt.Errorf("failed to copy live token to vault: %w", err)
 		}
 
@@ -248,18 +176,24 @@ func (s *StorageEngine) SwitchProfile(name string) error {
 }
 
 func (s *StorageEngine) SwitchProfileWithContext(ctx context.Context, name string) error {
+	if err := ValidateProfileName(name); err != nil {
+		return err
+	}
 	return s.Transaction(ctx, func(state *models.State) error {
 		acct, ok := state.Accounts[name]
-		if !ok {
+		if !ok || acct == nil {
 			return fmt.Errorf("%w: %s", ErrAccountNotFound, name)
 		}
 
-		srcToken := filepath.Join(s.AccountsDir, name, "antigravity-oauth-token")
-		if _, err := os.Stat(srcToken); os.IsNotExist(err) {
-			return fmt.Errorf("%w at %s", ErrSrcTokenNotFound, srcToken)
+		srcToken := s.TokenPath(name)
+		if _, err := os.Stat(srcToken); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("%w at %s", ErrSrcTokenNotFound, srcToken)
+			}
+			return fmt.Errorf("failed to stat source token at %s: %w", srcToken, err)
 		}
 
-		if err := s.atomicCopyFile(srcToken, s.LiveToken); err != nil {
+		if err := fsutil.CopyFileAtomic(srcToken, s.LiveToken); err != nil {
 			return fmt.Errorf("failed to swap token: %w", err)
 		}
 
@@ -271,6 +205,9 @@ func (s *StorageEngine) SwitchProfileWithContext(ctx context.Context, name strin
 }
 
 func (s *StorageEngine) RemoveProfile(name string) error {
+	if err := ValidateProfileName(name); err != nil {
+		return err
+	}
 	return s.Transaction(context.Background(), func(state *models.State) error {
 		if _, ok := state.Accounts[name]; !ok {
 			return fmt.Errorf("%w: %s", ErrAccountNotFound, name)
@@ -285,33 +222,24 @@ func (s *StorageEngine) RemoveProfile(name string) error {
 		}
 
 		acctDir := filepath.Join(s.AccountsDir, name)
-		_ = os.RemoveAll(acctDir)
-		return nil
-	})
-}
-
-func (s *StorageEngine) SetHubActiveWithContext(ctx context.Context, name string) error {
-	return s.Transaction(ctx, func(state *models.State) error {
-		acct, ok := state.Accounts[name]
-		if !ok {
-			return fmt.Errorf("%w: %s", ErrAccountNotFound, name)
+		if err := os.RemoveAll(acctDir); err != nil {
+			return fmt.Errorf("failed to remove account directory %s: %w", acctDir, err)
 		}
-		now := time.Now().UTC()
-		acct.LastUsedAt = &now
-		state.HubActive = &name
 		return nil
 	})
 }
 
 func (s *StorageEngine) SaveProfileFromTokenBytes(name string, tokenJSON []byte, email, projectID *string, planType string, setCLIActive, setHubActive bool) (*models.AccountMeta, error) {
+	if err := ValidateProfileName(name); err != nil {
+		return nil, err
+	}
 	if planType == "" {
 		planType = "STANDARD"
 	}
 	var savedAcct *models.AccountMeta
 	err := s.Transaction(context.Background(), func(state *models.State) error {
-		acctDir := filepath.Join(s.AccountsDir, name)
-		destToken := filepath.Join(acctDir, "antigravity-oauth-token")
-		if err := s.atomicWriteBytes(destToken, tokenJSON); err != nil {
+		destToken := s.TokenPath(name)
+		if err := fsutil.WriteBytesAtomic(destToken, tokenJSON, fsutil.PrivateFilePerm); err != nil {
 			return fmt.Errorf("failed to write token to vault: %w", err)
 		}
 
@@ -325,7 +253,7 @@ func (s *StorageEngine) SaveProfileFromTokenBytes(name string, tokenJSON []byte,
 			ProjectID:  projectID,
 			PlanType:   planType,
 		}
-		if existing, ok := state.Accounts[name]; ok && existing.SavedAt != nil {
+		if existing, ok := state.Accounts[name]; ok && existing != nil && existing.SavedAt != nil {
 			acct.SavedAt = existing.SavedAt
 			if acct.Email == nil {
 				acct.Email = existing.Email
@@ -353,10 +281,14 @@ func (s *StorageEngine) GetHubActiveProfile() (*models.AccountMeta, error) {
 	if err != nil {
 		return nil, err
 	}
-	if state.HubActive == nil {
+	if state.HubActive == nil || *state.HubActive == "" {
 		return nil, nil
 	}
-	return state.Accounts[*state.HubActive], nil
+	acct := state.Accounts[*state.HubActive]
+	if acct == nil {
+		return nil, nil
+	}
+	return acct, nil
 }
 
 func (s *StorageEngine) GetActiveProfile() (*models.AccountMeta, error) {
@@ -364,19 +296,26 @@ func (s *StorageEngine) GetActiveProfile() (*models.AccountMeta, error) {
 	if err != nil {
 		return nil, err
 	}
-	if state.Active == nil {
+	if state.Active == nil || *state.Active == "" {
 		return nil, nil
 	}
-	return state.Accounts[*state.Active], nil
+	acct := state.Accounts[*state.Active]
+	if acct == nil {
+		return nil, nil
+	}
+	return acct, nil
 }
 
 func (s *StorageEngine) GetProfile(name string) (*models.AccountMeta, error) {
+	if err := ValidateProfileName(name); err != nil {
+		return nil, err
+	}
 	state, err := s.LoadState()
 	if err != nil {
 		return nil, err
 	}
 	acct, ok := state.Accounts[name]
-	if !ok {
+	if !ok || acct == nil {
 		return nil, fmt.Errorf("%w: %s", ErrAccountNotFound, name)
 	}
 	return acct, nil

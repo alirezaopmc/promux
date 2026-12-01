@@ -7,7 +7,7 @@ import (
 	"unicode/utf8"
 )
 
-var ansiRegex = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+var ansiRegex = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]`)
 
 // VisibleWidth returns the visual character width of a string, ignoring ANSI escape sequences.
 func VisibleWidth(s string) int {
@@ -15,7 +15,7 @@ func VisibleWidth(s string) int {
 	return utf8.RuneCountInString(clean)
 }
 
-// StripANSI removes all ANSI escape sequences from a string.
+// StripANSI removes ANSI escape sequences from a string.
 func StripANSI(s string) string {
 	return ansiRegex.ReplaceAllString(s, "")
 }
@@ -32,13 +32,6 @@ func NewTable(headers ...string) *Table {
 	return &Table{
 		headers: headers,
 		gap:     2,
-	}
-}
-
-// SetGap sets the spacing between adjacent columns (default is 2).
-func (t *Table) SetGap(gap int) {
-	if gap >= 1 {
-		t.gap = gap
 	}
 }
 
@@ -109,11 +102,4 @@ func (t *Table) Render(w io.Writer) error {
 	}
 
 	return nil
-}
-
-// String renders the table and returns the resulting string.
-func (t *Table) String() string {
-	var b strings.Builder
-	_ = t.Render(&b)
-	return b.String()
 }

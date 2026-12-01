@@ -2,11 +2,9 @@ package cmd
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"path/filepath"
 	"sort"
 	"sync"
 	"time"
@@ -15,7 +13,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/alirezaopmc/promux/pkg/auth"
-	"github.com/alirezaopmc/promux/pkg/config"
 	"github.com/alirezaopmc/promux/pkg/models"
 	"github.com/alirezaopmc/promux/pkg/quota"
 	"github.com/alirezaopmc/promux/pkg/storage"
@@ -38,6 +35,15 @@ type AccountQuotaRecord struct {
 	Cached    bool              `json:"cached"`
 	Gemini    *ModelQuotaRecord `json:"gemini,omitempty"`
 	Error     string            `json:"error,omitempty"`
+}
+
+type quotaResultEntry struct {
+	name      string
+	isActive  bool
+	qs        *models.QuotaSummary
+	projectID string
+	cached    bool
+	err       error
 }
 
 func newQuotaCmd() *cobra.Command {
@@ -72,93 +78,76 @@ func newQuotaCmd() *cobra.Command {
   promux quota --all --json`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := requireToolCapability("quota"); err != nil {
+				return err
+			}
 			store := GetStorage()
 			out := cmd.OutOrStdout()
-			ctx := cmd.Context()
-			if ctx == nil {
-				ctx = context.Background()
+			ctx := cmdContext(cmd)
+
+			if len(args) > 0 && accountName != "" {
+				return fmt.Errorf("cannot specify both positional account %q and --account %q", args[0], accountName)
+			}
+			if allAccounts && accountName != "" {
+				return fmt.Errorf("cannot specify both --all and --account %q", accountName)
+			}
+			if allAccounts && len(args) > 0 {
+				return fmt.Errorf("cannot specify both --all and positional account %q", args[0])
+			}
+
+			state, err := store.LoadState()
+			if err != nil {
+				return err
 			}
 
 			if len(args) > 0 {
 				if args[0] == "all" {
-					allAccounts = true
-				} else if accountName == "" {
+					if acct, literalAllExists := state.Accounts["all"]; literalAllExists && acct != nil {
+						accountName = "all"
+					} else {
+						allAccounts = true
+					}
+				} else {
 					accountName = args[0]
 				}
 			}
 
 			cache := quota.NewCache(store.Home)
+			errOut := cmd.ErrOrStderr()
 
 			if allAccounts {
 				if prime {
-					results, err := primeAllEligibleFunc(ctx, store, cache, false)
-					if err != nil {
+					if err := runPrimeAllForQuota(ctx, out, errOut, store, cache); err != nil {
 						return err
 					}
-					if !JSONOut {
-						printed := false
-						for _, r := range results {
-							if r.Primed {
-								if r.Error != "" {
-									cleanWarn := quota.FormatQuotaError(errors.New(r.Error), Verbose || DebugMode)
-									fmt.Fprintf(out, "⚡ Primed weekly quota for profile '%s' (warning: %s)\n", r.Account, cleanWarn)
-								} else {
-									fmt.Fprintf(out, "⚡ Primed weekly quota for profile '%s'\n", r.Account)
-								}
-								printed = true
-							} else if r.Error != "" {
-								cleanErr := quota.FormatPrimeError(errors.New(r.Error), Verbose || DebugMode)
-								fmt.Fprintf(out, "✗ Failed to prime profile '%s': %s\n", r.Account, cleanErr)
-								printed = true
-							}
-						}
-						if printed {
-							fmt.Fprintln(out)
-						}
-					}
 				}
-				return listAllQuotas(out, store, cache, force)
+				return listAllQuotas(ctx, out, store, cache, state, force)
 			}
 
 			targetName := accountName
 			if targetName == "" {
-				active, err := store.GetActiveProfile()
-				if err != nil {
-					return err
-				}
-				if active == nil {
+				if state.Active == nil || *state.Active == "" {
 					return fmt.Errorf("no active profile set; use --account <name>, 'promux quota --all', or 'promux switch <name>'")
 				}
-				targetName = active.Name
+				targetName = *state.Active
 			}
 
 			if prime {
-				res, err := primeAccountFunc(ctx, store, cache, targetName, false)
-				if err != nil {
-					if !JSONOut {
-						cleanErr := quota.FormatPrimeError(err, Verbose || DebugMode)
-						fmt.Fprintf(out, "✗ Failed to prime profile '%s': %s\n\n", targetName, cleanErr)
-					}
-				} else if !JSONOut && res != nil && res.Primed {
-					if res.Error != "" {
-						cleanWarn := quota.FormatQuotaError(errors.New(res.Error), Verbose || DebugMode)
-						fmt.Fprintf(out, "⚡ Primed weekly quota for profile '%s' (warning: %s)\n\n", targetName, cleanWarn)
-					} else {
-						fmt.Fprintf(out, "⚡ Primed weekly quota for profile '%s'\n\n", targetName)
-					}
+				if err := runPrimeSingleForQuota(ctx, out, errOut, store, cache, targetName); err != nil {
+					return err
 				}
 			}
 
-			qs, _, err := fetchAccountQuota(store, cache, targetName, force)
+			qs, _, _, err := quota.GetOrQueryQuota(ctx, store, cache, state, targetName, force)
 			if err != nil {
-				if !JSONOut && !Verbose && !DebugMode {
+				if !JSONOut && !Verbose {
 					return errors.New(quota.FormatQuotaError(err, false))
 				}
 				return err
 			}
 
 			if JSONOut {
-				return json.NewEncoder(out).Encode(qs)
+				return writeJSON(out, qs)
 			}
 
 			printQuota(out, targetName, qs)
@@ -174,93 +163,112 @@ func newQuotaCmd() *cobra.Command {
 	return cmd
 }
 
-func fetchAccountQuota(store *storage.StorageEngine, cache *quota.QuotaCache, targetName string, force bool) (*models.QuotaSummary, string, error) {
-	if !force {
-		if cached, ok := cache.Get(targetName); ok {
-			return cached, "", nil
-		}
-	}
-
-	acct, err := store.GetProfile(targetName)
-	if err != nil {
-		return nil, "", err
-	}
-
-	state, _ := store.LoadState()
-	isActive := state.Active != nil && *state.Active == targetName
-
-	if isActive {
-		auth.SafeSyncLiveToVault(store, targetName)
-	}
-
-	vaultToken := filepath.Join(store.AccountsDir, targetName, "antigravity-oauth-token")
-	tokenData, err := auth.ReadTokenData(vaultToken)
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to read token: %w", err)
-	}
-
-	accToken := auth.ExtractAccessToken(tokenData)
-	if accToken == "" || auth.IsTokenExpired(tokenData, config.DefaultTokenExpiryBufferSeconds) {
-		_, err := auth.RefreshAccountToken(store, targetName, true)
-		if err != nil {
-			return nil, "", fmt.Errorf("failed to refresh token: %w", err)
-		}
-		tokenData, _ = auth.ReadTokenData(vaultToken)
-		accToken = auth.ExtractAccessToken(tokenData)
-	}
-
-	client := quota.NewClient(accToken, "", config.GetHTTPTimeout())
-	projectID := ""
-	if acct.ProjectID != nil {
-		projectID = *acct.ProjectID
-	}
-
-	if projectID == "" {
-		meta, err := client.LoadMetadata()
-		if err == nil && meta.ProjectID != "" {
-			projectID = meta.ProjectID
-		}
-	}
-
-	qs, err := client.GetQuota(projectID)
-	if err != nil {
-		return nil, projectID, fmt.Errorf("failed to fetch quota: %w", err)
-	}
-
-	_ = cache.Set(targetName, qs)
-	return qs, projectID, nil
-}
-
-func listAllQuotas(out io.Writer, store *storage.StorageEngine, cache *quota.QuotaCache, force bool) error {
-	state, err := store.LoadState()
+func runPrimeAllForQuota(ctx context.Context, out, errOut io.Writer, store *storage.StorageEngine, cache *quota.QuotaCache) error {
+	results, err := primeAllEligibleFunc(ctx, store, cache, false)
 	if err != nil {
 		return err
 	}
+	if JSONOut {
+		for _, r := range results {
+			if r.Primed && r.Error != "" {
+				cleanWarn := quota.FormatQuotaError(errors.New(r.Error), Verbose)
+				fmt.Fprintf(errOut, "warning: primed weekly quota for profile '%s' with warning: %s\n", r.Account, cleanWarn)
+			} else if !r.Primed && r.Error != "" {
+				cleanErr := quota.FormatPrimeError(errors.New(r.Error), Verbose)
+				fmt.Fprintf(errOut, "warning: failed to prime profile '%s': %s\n", r.Account, cleanErr)
+			}
+		}
+		return nil
+	}
+	printed := false
+	for _, r := range results {
+		if r.Primed {
+			if r.Error != "" {
+				cleanWarn := quota.FormatQuotaError(errors.New(r.Error), Verbose)
+				fmt.Fprintf(out, "⚡ Primed weekly quota for profile '%s' (warning: %s)\n", r.Account, cleanWarn)
+			} else {
+				fmt.Fprintf(out, "⚡ Primed weekly quota for profile '%s'\n", r.Account)
+			}
+			printed = true
+		} else if r.Error != "" {
+			cleanErr := quota.FormatPrimeError(errors.New(r.Error), Verbose)
+			fmt.Fprintf(out, "✗ Failed to prime profile '%s': %s\n", r.Account, cleanErr)
+			printed = true
+		}
+	}
+	if printed {
+		fmt.Fprintln(out)
+	}
+	return nil
+}
 
-	if len(state.Accounts) == 0 {
+func runPrimeSingleForQuota(ctx context.Context, out, errOut io.Writer, store *storage.StorageEngine, cache *quota.QuotaCache, targetName string) error {
+	res, err := primeAccountFunc(ctx, store, cache, targetName, false)
+	if err != nil {
+		if res == nil {
+			if !JSONOut && !Verbose {
+				return errors.New(quota.FormatPrimeError(err, false))
+			}
+			return err
+		}
+		cleanErr := quota.FormatPrimeError(err, Verbose)
 		if JSONOut {
-			return json.NewEncoder(out).Encode([]AccountQuotaRecord{})
+			fmt.Fprintf(errOut, "warning: failed to prime profile '%s': %s\n", targetName, cleanErr)
+		} else {
+			fmt.Fprintf(out, "✗ Failed to prime profile '%s': %s\n\n", targetName, cleanErr)
+		}
+		return nil
+	}
+	if res != nil && res.Primed {
+		if JSONOut {
+			if res.Error != "" {
+				cleanWarn := quota.FormatQuotaError(errors.New(res.Error), Verbose)
+				fmt.Fprintf(errOut, "warning: primed weekly quota for profile '%s' with warning: %s\n", targetName, cleanWarn)
+			}
+			return nil
+		}
+		if res.Error != "" {
+			cleanWarn := quota.FormatQuotaError(errors.New(res.Error), Verbose)
+			fmt.Fprintf(out, "⚡ Primed weekly quota for profile '%s' (warning: %s)\n\n", targetName, cleanWarn)
+		} else {
+			fmt.Fprintf(out, "⚡ Primed weekly quota for profile '%s'\n\n", targetName)
+		}
+	} else if res != nil && res.Error != "" {
+		cleanErr := quota.FormatPrimeError(errors.New(res.Error), Verbose)
+		if JSONOut {
+			fmt.Fprintf(errOut, "warning: failed to prime profile '%s': %s\n", targetName, cleanErr)
+		} else {
+			fmt.Fprintf(out, "✗ Failed to prime profile '%s': %s\n\n", targetName, cleanErr)
+		}
+	}
+	return nil
+}
+
+func listAllQuotas(ctx context.Context, out io.Writer, store *storage.StorageEngine, cache *quota.QuotaCache, state *models.State, force bool) error {
+	if state == nil {
+		var err error
+		state, err = store.LoadState()
+		if err != nil {
+			return err
+		}
+	}
+
+	accountNames := make([]string, 0, len(state.Accounts))
+	for name, acct := range state.Accounts {
+		if acct != nil {
+			accountNames = append(accountNames, name)
+		}
+	}
+	if len(accountNames) == 0 {
+		if JSONOut {
+			return writeJSON(out, []AccountQuotaRecord{})
 		}
 		fmt.Fprintln(out, "No profiles registered in vault.")
 		return nil
 	}
-
-	accountNames := make([]string, 0, len(state.Accounts))
-	for name := range state.Accounts {
-		accountNames = append(accountNames, name)
-	}
 	sort.Strings(accountNames)
 
-	type resultEntry struct {
-		name      string
-		isActive  bool
-		qs        *models.QuotaSummary
-		projectID string
-		cached    bool
-		err       error
-	}
-
-	results := make([]resultEntry, len(accountNames))
+	results := make([]quotaResultEntry, len(accountNames))
 	var wg sync.WaitGroup
 
 	for i, name := range accountNames {
@@ -268,14 +276,8 @@ func listAllQuotas(out io.Writer, store *storage.StorageEngine, cache *quota.Quo
 		go func(idx int, acctName string) {
 			defer wg.Done()
 			isActive := state.Active != nil && *state.Active == acctName
-			wasCached := false
-			if !force {
-				if _, ok := cache.Get(acctName); ok {
-					wasCached = true
-				}
-			}
-			qs, projID, err := fetchAccountQuota(store, cache, acctName, force)
-			results[idx] = resultEntry{
+			qs, projID, wasCached, err := quota.GetOrQueryQuota(ctx, store, cache, state, acctName, force)
+			results[idx] = quotaResultEntry{
 				name:      acctName,
 				isActive:  isActive,
 				qs:        qs,
@@ -288,37 +290,40 @@ func listAllQuotas(out io.Writer, store *storage.StorageEngine, cache *quota.Quo
 	wg.Wait()
 
 	now := time.Now().UTC()
-
 	if JSONOut {
-		records := make([]AccountQuotaRecord, len(results))
-		for i, res := range results {
-			rec := AccountQuotaRecord{
-				Account:   res.name,
-				Active:    res.isActive,
-				ProjectID: res.projectID,
-				Cached:    res.cached,
-			}
-			if res.err != nil {
-				rec.Error = res.err.Error()
-			} else if res.qs != nil {
-				rec.Gemini = &ModelQuotaRecord{
-					Remaining5h:         res.qs.Gemini5hRemaining,
-					Reset5h:             res.qs.Gemini5hReset,
-					Reset5hRelative:     formatResetRelative(res.qs.Gemini5hReset, now),
-					RemainingWeekly:     res.qs.GeminiWeeklyRemaining,
-					ResetWeekly:         res.qs.GeminiWeeklyReset,
-					ResetWeeklyRelative: formatResetRelative(res.qs.GeminiWeeklyReset, now),
-				}
-			}
-			records[i] = rec
-		}
-		enc := json.NewEncoder(out)
-		enc.SetIndent("", "  ")
-		return enc.Encode(records)
+		return writeQuotaAllJSON(out, results, now)
 	}
+	return renderQuotaTable(out, results, now)
+}
 
+func writeQuotaAllJSON(out io.Writer, results []quotaResultEntry, now time.Time) error {
+	records := make([]AccountQuotaRecord, len(results))
+	for i, res := range results {
+		rec := AccountQuotaRecord{
+			Account:   res.name,
+			Active:    res.isActive,
+			ProjectID: res.projectID,
+			Cached:    res.cached,
+		}
+		if res.err != nil {
+			rec.Error = res.err.Error()
+		} else if res.qs != nil {
+			rec.Gemini = &ModelQuotaRecord{
+				Remaining5h:         res.qs.Gemini5hRemaining,
+				Reset5h:             res.qs.Gemini5hReset,
+				Reset5hRelative:     formatResetRelative(res.qs.Gemini5hReset, now),
+				RemainingWeekly:     res.qs.GeminiWeeklyRemaining,
+				ResetWeekly:         res.qs.GeminiWeeklyReset,
+				ResetWeeklyRelative: formatResetRelative(res.qs.GeminiWeeklyReset, now),
+			}
+		}
+		records[i] = rec
+	}
+	return writeJSON(out, records)
+}
+
+func renderQuotaTable(out io.Writer, results []quotaResultEntry, now time.Time) error {
 	tbl := terminal.NewTable("  PROFILE", "5H", "WK")
-
 	for _, res := range results {
 		prefix := " "
 		if res.isActive {
@@ -327,7 +332,7 @@ func listAllQuotas(out io.Writer, store *storage.StorageEngine, cache *quota.Quo
 
 		prefixName := fmt.Sprintf("%s %s", prefix, res.name)
 
-		if res.err != nil {
+		if res.err != nil || res.qs == nil {
 			errStr := color.RedString("[ERROR]")
 			tbl.AddRow(prefixName, errStr, "-")
 			continue
@@ -338,22 +343,22 @@ func listAllQuotas(out io.Writer, store *storage.StorageEngine, cache *quota.Quo
 
 		tbl.AddRow(prefixName, g5, gw)
 	}
-
 	return tbl.Render(out)
+}
+
+func colorByFraction(fraction float64, text string) string {
+	if fraction > 0.5 {
+		return color.GreenString(text)
+	}
+	if fraction > 0.2 {
+		return color.YellowString(text)
+	}
+	return color.RedString(text)
 }
 
 func formatOverviewCell(fraction float64, resetStr *string, now time.Time) string {
 	pctRaw := quota.FormatWholePercentage(fraction)
-	pctFormatted := fmt.Sprintf("%4s", pctRaw)
-
-	var pct string
-	if fraction > 0.5 {
-		pct = color.GreenString(pctFormatted)
-	} else if fraction > 0.2 {
-		pct = color.YellowString(pctFormatted)
-	} else {
-		pct = color.RedString(pctFormatted)
-	}
+	pct := colorByFraction(fraction, fmt.Sprintf("%4s", pctRaw))
 
 	if resetStr != nil && *resetStr != "" {
 		if t, ok := quota.ParseResetTimestamp(*resetStr); ok {
@@ -385,14 +390,7 @@ func printQuota(w io.Writer, name string, qs *models.QuotaSummary) {
 	now := time.Now().UTC()
 
 	formatWindow := func(fraction float64, resetStr *string) string {
-		pct := quota.FormatPercentage(fraction)
-		if fraction > 0.5 {
-			pct = color.GreenString(pct)
-		} else if fraction > 0.2 {
-			pct = color.YellowString(pct)
-		} else {
-			pct = color.RedString(pct)
-		}
+		pct := colorByFraction(fraction, quota.FormatPercentage(fraction))
 
 		if resetStr != nil && *resetStr != "" {
 			if t, ok := quota.ParseResetTimestamp(*resetStr); ok {
@@ -418,6 +416,9 @@ func newRefreshCmd() *cobra.Command {
 		Short: "Force an OAuth token refresh for the active or named profile",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := requireToolCapability("refresh"); err != nil {
+				return err
+			}
 			store := GetStorage()
 			targetName := ""
 			if len(args) > 0 {
@@ -433,12 +434,19 @@ func newRefreshCmd() *cobra.Command {
 				targetName = active.Name
 			}
 
-			refreshed, err := auth.RefreshAccountToken(store, targetName, force)
+			refreshed, err := auth.RefreshAccountTokenWithContext(cmdContext(cmd), store, targetName, force)
 			if err != nil {
 				return err
 			}
 
 			out := cmd.OutOrStdout()
+			if JSONOut {
+				return writeJSON(out, map[string]any{
+					"account":   targetName,
+					"refreshed": refreshed,
+				})
+			}
+
 			if refreshed {
 				fmt.Fprintf(out, "✓ Successfully refreshed OAuth credentials for '%s'\n", targetName)
 			} else {

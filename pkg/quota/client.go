@@ -2,8 +2,8 @@ package quota
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -12,6 +12,8 @@ import (
 	"github.com/alirezaopmc/promux/pkg/config"
 	"github.com/alirezaopmc/promux/pkg/models"
 )
+
+const maxQuotaResponseBytes = 4 << 20 // 4 MiB
 
 type QuotaClient struct {
 	Token      string
@@ -46,12 +48,10 @@ func getCandidateURLsWithDefaults(baseURL, endpoint, prodURL, dailyURL string) [
 	candidates = append(candidates, primary+endpoint)
 
 	var peer string
-	if primary == daily {
+	switch primary {
+	case daily:
 		peer = prod
-	} else if primary == prod {
-		peer = daily
-	} else {
-		// Custom primary URL: try both daily and prod as secondary fallbacks
+	default:
 		peer = daily
 	}
 
@@ -82,7 +82,14 @@ func (c *QuotaClient) candidateURLs(endpoint string) []string {
 	return getCandidateURLs(c.BaseURL, endpoint)
 }
 
-func (c *QuotaClient) post(endpoint string, payload any) (map[string]any, error) {
+func (c *QuotaClient) post(ctx context.Context, endpoint string, payload any) (map[string]any, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -92,7 +99,11 @@ func (c *QuotaClient) post(endpoint string, payload any) (map[string]any, error)
 
 	var lastErr error
 	for _, u := range urlsToTry {
-		req, err := http.NewRequest(http.MethodPost, u, bytes.NewReader(bodyBytes))
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(bodyBytes))
 		if err != nil {
 			lastErr = err
 			continue
@@ -104,13 +115,19 @@ func (c *QuotaClient) post(endpoint string, payload any) (map[string]any, error)
 
 		resp, err := c.HTTPClient.Do(req)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			lastErr = err
 			continue
 		}
 
-		respBytes, err := io.ReadAll(resp.Body)
+		respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxQuotaResponseBytes))
 		_ = resp.Body.Close()
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
 			lastErr = err
 			continue
 		}
@@ -132,42 +149,15 @@ func (c *QuotaClient) post(endpoint string, payload any) (map[string]any, error)
 	return nil, lastErr
 }
 
-func (c *QuotaClient) FetchEmail() (string, error) {
-	req, err := http.NewRequest(http.MethodGet, config.UserInfoURL, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+c.Token)
-	req.Header.Set("User-Agent", config.UserAgent)
-
-	resp, err := c.HTTPClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("userinfo endpoint returned HTTP %d", resp.StatusCode)
-	}
-
-	var data map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
-		return "", err
-	}
-
-	if email, ok := data["email"].(string); ok {
-		return email, nil
-	}
-	return "", nil
-}
-
 type MetadataResponse struct {
 	ProjectID string
-	Tier      string
-	PlanName  string
 }
 
 func (c *QuotaClient) LoadMetadata() (*MetadataResponse, error) {
+	return c.LoadMetadataWithContext(context.Background())
+}
+
+func (c *QuotaClient) LoadMetadataWithContext(ctx context.Context) (*MetadataResponse, error) {
 	payload := map[string]any{
 		"metadata": map[string]any{
 			"ideType":    "ANTIGRAVITY",
@@ -176,15 +166,12 @@ func (c *QuotaClient) LoadMetadata() (*MetadataResponse, error) {
 		},
 	}
 
-	resp, err := c.post(config.LoadEndpoint, payload)
+	resp, err := c.post(ctx, config.LoadEndpoint, payload)
 	if err != nil {
 		return nil, err
 	}
 
-	res := &MetadataResponse{
-		Tier:     "free-tier",
-		PlanName: "Antigravity",
-	}
+	res := &MetadataResponse{}
 
 	if proj, ok := resp["cloudaicompanionProject"].(map[string]any); ok {
 		if id, ok := proj["id"].(string); ok {
@@ -194,26 +181,30 @@ func (c *QuotaClient) LoadMetadata() (*MetadataResponse, error) {
 		res.ProjectID = projStr
 	}
 
-	if tierInfo, ok := resp["currentTier"].(map[string]any); ok {
-		if id, ok := tierInfo["id"].(string); ok {
-			res.Tier = id
-		}
-		if name, ok := tierInfo["name"].(string); ok {
-			res.PlanName = name
-		}
-	}
-
 	return res, nil
 }
 
-func (c *QuotaClient) GetQuota(projectID string) (*models.QuotaSummary, error) {
-	resp, err := c.post(config.QuotaEndpoint, map[string]any{"project": projectID})
-	if err != nil {
-		return nil, err
+func parseRemainingFraction(m map[string]any) (float64, bool) {
+	rem, exists := m["remainingFraction"]
+	if !exists {
+		return 0, false
 	}
+	switch v := rem.(type) {
+	case float64:
+		return v, true
+	case int:
+		return float64(v), true
+	case int64:
+		return float64(v), true
+	case json.Number:
+		if f, err := v.Float64(); err == nil {
+			return f, true
+		}
+	}
+	return 0, false
+}
 
-	qs := models.NewQuotaSummary()
-
+func parseSummaryGroups(resp map[string]any, qs *models.QuotaSummary) {
 	groups, _ := resp["groups"].([]any)
 	for _, g := range groups {
 		groupMap, ok := g.(map[string]any)
@@ -235,20 +226,9 @@ func (c *QuotaClient) GetQuota(projectID string) (*models.QuotaSummary, error) {
 			window, _ := bucketMap["window"].(string)
 			windowLower := strings.ToLower(window)
 
-			var remVal float64 = 1.0
-			if rem, exists := bucketMap["remainingFraction"]; exists {
-				switch v := rem.(type) {
-				case float64:
-					remVal = v
-				case int:
-					remVal = float64(v)
-				case int64:
-					remVal = float64(v)
-				case json.Number:
-					if f, err := v.Float64(); err == nil {
-						remVal = f
-					}
-				}
+			remVal, ok := parseRemainingFraction(bucketMap)
+			if !ok {
+				remVal = 1.0
 			}
 
 			var resetStr *string
@@ -268,74 +248,80 @@ func (c *QuotaClient) GetQuota(projectID string) (*models.QuotaSummary, error) {
 			}
 		}
 	}
+}
 
-	// Query retrieveUserQuota for real-time per-model consumption
-	uqResp, err := c.post(config.UserQuotaEndpoint, map[string]any{"project": projectID})
-	if err == nil && uqResp != nil {
-		if buckets, ok := uqResp["buckets"].([]any); ok {
-			now := time.Now().UTC()
-			for _, b := range buckets {
-				bMap, ok := b.(map[string]any)
-				if !ok {
-					continue
-				}
-				modelID, _ := bMap["modelId"].(string)
-				mid := strings.ToLower(modelID)
-				if !strings.Contains(mid, "gemini") {
-					continue
-				}
+func enrichFromUserQuota(uqResp map[string]any, qs *models.QuotaSummary, now time.Time) {
+	buckets, ok := uqResp["buckets"].([]any)
+	if !ok {
+		return
+	}
+	for _, b := range buckets {
+		bMap, ok := b.(map[string]any)
+		if !ok {
+			continue
+		}
+		modelID, _ := bMap["modelId"].(string)
+		if !strings.Contains(strings.ToLower(modelID), "gemini") {
+			continue
+		}
 
-				var remVal *float64
-				if rem, exists := bMap["remainingFraction"]; exists {
-					switch v := rem.(type) {
-					case float64:
-						remVal = &v
-					case int:
-						fv := float64(v)
-						remVal = &fv
-					case int64:
-						fv := float64(v)
-						remVal = &fv
-					case json.Number:
-						if f, err := v.Float64(); err == nil {
-							remVal = &f
-						}
-					}
-				}
-				if remVal == nil {
-					continue
-				}
+		remVal, ok := parseRemainingFraction(bMap)
+		if !ok {
+			continue
+		}
 
-				var resetStr *string
-				var diff time.Duration
-				hasDiff := false
-				if rst, ok := bMap["resetTime"].(string); ok && rst != "" {
-					resetStr = &rst
-					if t, ok := ParseResetTimestamp(rst); ok {
-						diff = t.Sub(now)
-						hasDiff = true
-					}
-				}
+		var resetStr *string
+		var diff time.Duration
+		hasDiff := false
+		if rst, ok := bMap["resetTime"].(string); ok && rst != "" {
+			resetStr = &rst
+			if t, ok := ParseResetTimestamp(rst); ok {
+				diff = t.Sub(now)
+				hasDiff = true
+			}
+		}
 
-				// Resets within 24 hours reflect the 5-hour rolling limit or daily exhaustion cooldown
-				if !hasDiff || diff <= 24*time.Hour {
-					if *remVal < qs.Gemini5hRemaining || qs.Gemini5hReset == nil {
-						qs.Gemini5hRemaining = *remVal
-						if resetStr != nil {
-							qs.Gemini5hReset = resetStr
-						}
-					}
-				} else {
-					// Multi-day reset (> 24 hours) indicates weekly window
-					if *remVal < qs.GeminiWeeklyRemaining || qs.GeminiWeeklyReset == nil {
-						qs.GeminiWeeklyRemaining = *remVal
-						if resetStr != nil {
-							qs.GeminiWeeklyReset = resetStr
-						}
-					}
+		// Resets within 24 hours reflect the 5-hour rolling limit or daily exhaustion cooldown
+		if !hasDiff || diff <= 24*time.Hour {
+			if remVal < qs.Gemini5hRemaining || qs.Gemini5hReset == nil {
+				qs.Gemini5hRemaining = remVal
+				if resetStr != nil {
+					qs.Gemini5hReset = resetStr
+				}
+			}
+		} else {
+			// Multi-day reset (> 24 hours) indicates weekly window
+			if remVal < qs.GeminiWeeklyRemaining || qs.GeminiWeeklyReset == nil {
+				qs.GeminiWeeklyRemaining = remVal
+				if resetStr != nil {
+					qs.GeminiWeeklyReset = resetStr
 				}
 			}
 		}
+	}
+}
+
+func (c *QuotaClient) GetQuota(projectID string) (*models.QuotaSummary, error) {
+	return c.GetQuotaWithContext(context.Background(), projectID)
+}
+
+func (c *QuotaClient) GetQuotaWithContext(ctx context.Context, projectID string) (*models.QuotaSummary, error) {
+	resp, err := c.post(ctx, config.QuotaEndpoint, map[string]any{"project": projectID})
+	if err != nil {
+		return nil, err
+	}
+
+	qs := models.NewQuotaSummary()
+	parseSummaryGroups(resp, qs)
+
+	// Query retrieveUserQuota for real-time per-model consumption
+	uqResp, err := c.post(ctx, config.UserQuotaEndpoint, map[string]any{"project": projectID})
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+	} else if uqResp != nil {
+		enrichFromUserQuota(uqResp, qs, time.Now().UTC())
 	}
 
 	return qs, nil

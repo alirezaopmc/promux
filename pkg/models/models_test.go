@@ -34,6 +34,12 @@ func TestAccountState(t *testing.T) {
 	if got := acctExpired.State(now); got != StateStandby {
 		t.Fatalf("expected standby, got %s", got)
 	}
+
+	// Nil AccountMeta -> disabled (never panics)
+	var nilAcct *AccountMeta
+	if got := nilAcct.State(now); got != StateDisabled {
+		t.Fatalf("expected disabled for nil AccountMeta, got %s", got)
+	}
 }
 
 func TestJSONStateUnmarshal(t *testing.T) {
@@ -44,11 +50,10 @@ func TestJSONStateUnmarshal(t *testing.T) {
 				"name": "alpha",
 				"enabled": true,
 				"cooldown_until": "2026-10-16T02:00:00+00:00",
-				"saved_at": "2026-10-15T12:00:00+00:00",
-				"last_used_at": "2026-10-15T12:30:00+00:00",
+				"saved_at": "2026-10-15T12:00:00.123456",
+				"last_used_at": "2026-10-15T12:30:00Z",
 				"email": "user@example.com",
-				"project_id": "proj-123",
-				"plan_type": "PRO"
+				"project_id": "proj-123"
 			}
 		}
 	}`
@@ -65,7 +70,7 @@ func TestJSONStateUnmarshal(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected account 'alpha'")
 	}
-	if alpha.Name != "alpha" || !alpha.Enabled || alpha.PlanType != "PRO" {
+	if alpha.Name != "alpha" || !alpha.Enabled || alpha.PlanType != "STANDARD" {
 		t.Fatalf("unexpected account details: %+v", alpha)
 	}
 	if alpha.Email == nil || *alpha.Email != "user@example.com" {
@@ -74,21 +79,15 @@ func TestJSONStateUnmarshal(t *testing.T) {
 	if alpha.ProjectID == nil || *alpha.ProjectID != "proj-123" {
 		t.Fatalf("expected project_id proj-123, got %v", alpha.ProjectID)
 	}
-	if alpha.CooldownUntil == nil {
-		t.Fatalf("expected cooldown_until parsed")
+	if alpha.CooldownUntil == nil || alpha.SavedAt == nil || alpha.LastUsedAt == nil {
+		t.Fatalf("expected timestamps parsed: %+v", alpha)
 	}
 }
 
-func TestQuotaSummary(t *testing.T) {
+func TestQuotaSummaryDefaults(t *testing.T) {
 	q := NewQuotaSummary()
-	q.Gemini5hRemaining = 0.8
-	q.GeminiWeeklyRemaining = 0.9
-
-	if q.MinShortWindow() != 0.8 {
-		t.Fatalf("expected MinShortWindow 0.8, got %v", q.MinShortWindow())
-	}
-	if q.MinWeekly() != 0.9 {
-		t.Fatalf("expected MinWeekly 0.9, got %v", q.MinWeekly())
+	if q.Gemini5hRemaining != 1.0 || q.GeminiWeeklyRemaining != 1.0 {
+		t.Fatalf("expected 1.0 defaults, got %+v", q)
 	}
 }
 

@@ -3,12 +3,15 @@ package quota
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
 
+	"github.com/alirezaopmc/promux/internal/fsutil"
 	"github.com/alirezaopmc/promux/pkg/config"
 	"github.com/alirezaopmc/promux/pkg/lock"
 	"github.com/alirezaopmc/promux/pkg/models"
@@ -56,38 +59,24 @@ func (qc *QuotaCache) GetTTL() time.Duration {
 func (qc *QuotaCache) read() *CacheData {
 	data, err := os.ReadFile(qc.CacheFile)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "warning: failed to read quota cache %s: %v\n", qc.CacheFile, err)
+		}
 		return &CacheData{Accounts: make(map[string]*CachedAccountEntry)}
 	}
 	var res CacheData
-	if err := json.Unmarshal(data, &res); err != nil || res.Accounts == nil {
+	if err := json.Unmarshal(data, &res); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: failed to parse quota cache %s: %v\n", qc.CacheFile, err)
 		return &CacheData{Accounts: make(map[string]*CachedAccountEntry)}
+	}
+	if res.Accounts == nil {
+		res.Accounts = make(map[string]*CachedAccountEntry)
 	}
 	return &res
 }
 
 func (qc *QuotaCache) write(data *CacheData) error {
-	if err := os.MkdirAll(qc.CacheDir, 0755); err != nil {
-		return err
-	}
-	tmpFile := qc.CacheFile + ".tmp"
-	f, err := os.OpenFile(tmpFile, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-
-	enc := json.NewEncoder(f)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpFile)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpFile)
-		return err
-	}
-
-	return os.Rename(tmpFile, qc.CacheFile)
+	return fsutil.WriteJSONAtomic(qc.CacheFile, data)
 }
 
 func (qc *QuotaCache) Get(accountName string) (*models.QuotaSummary, bool) {

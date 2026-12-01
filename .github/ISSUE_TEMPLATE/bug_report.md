@@ -22,7 +22,7 @@ A clear and concise description of what you expected to happen.
  - OS: [e.g. Linux Ubuntu 24.04, macOS Sonoma, Windows 11]
  - Promux Version: [e.g. 1.2.1 (`promux version`)]
  - Antigravity CLI Version: [e.g. 2.0]
- - Go Version (if building from source): [e.g. 1.24]
+ - Go Version (if building from source): [e.g. 1.26]
 
 **Additional context**
 Add any other context about the problem here (e.g. sanitized log output from `~/.gemini/antigravity-cli/cli.log`). Please make sure to NEVER include real OAuth tokens or secrets in issue reports.

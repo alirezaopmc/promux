@@ -21,6 +21,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fatih/color"
+
 	"github.com/alirezaopmc/promux/pkg/auth"
 	"github.com/alirezaopmc/promux/pkg/config"
 	"github.com/alirezaopmc/promux/pkg/hub"
@@ -52,7 +54,7 @@ func setupHubCLITestEnv(t *testing.T) (promuxDir, geminiDir, hubGeminiDir, cliTo
 
 	ToolName = "agy"
 	JSONOut = false
-	DebugMode = false
+	Verbose = false
 
 	cliTokenPath = config.LiveTokenFile(geminiDir)
 	hubTokenPath = config.HubLiveTokenFile("")
@@ -85,18 +87,22 @@ func makeHubTestTokenJSON(t *testing.T, accessToken, refreshToken, email string,
 
 func executeCommandStreams(args ...string) (stdout, stderr string, err error) {
 	testCLIMu.Lock()
+	origNoColor := color.NoColor
 	defer func() {
 		resetCmdFlags(RootCmd)
 		ToolName = "agy"
 		JSONOut = false
-		DebugMode = false
+		Verbose = false
+		NoColor = false
+		color.NoColor = origNoColor
 		testCLIMu.Unlock()
 	}()
 
 	resetCmdFlags(RootCmd)
 	ToolName = "agy"
 	JSONOut = false
-	DebugMode = false
+	Verbose = false
+	NoColor = false
 
 	outBuf := new(bytes.Buffer)
 	errBuf := new(bytes.Buffer)
@@ -307,6 +313,8 @@ func TestCLISwitchHubFlagFailedRefreshLeavesCLIAndHubUntouched(t *testing.T) {
 	}))
 	defer mockOAuth.Close()
 	t.Setenv("PROMUX_OAUTH_TOKEN_URL", mockOAuth.URL)
+	t.Setenv("PROMUX_OAUTH_CLIENT_ID", "test-client-id")
+	t.Setenv("PROMUX_OAUTH_CLIENT_SECRET", "test-client-secret")
 
 	_, _, _, cliTokenPath, hubTokenPath, _ := setupHubCLITestEnv(t)
 	future := time.Now().UTC().Add(2 * time.Hour)
@@ -799,5 +807,120 @@ func TestCLIHelperProcess(t *testing.T) {
 		fmt.Println("READY")
 		<-sigCh
 		os.Exit(0)
+	}
+}
+
+func TestCLINextHubAtomicityAndRollback(t *testing.T) {
+	failRefresh := true
+	mockOAuth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failRefresh {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid_grant"})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "beta-refreshed-acc",
+			"expires_in":   3600,
+		})
+	}))
+	defer mockOAuth.Close()
+	t.Setenv("PROMUX_OAUTH_TOKEN_URL", mockOAuth.URL)
+	t.Setenv("PROMUX_OAUTH_CLIENT_ID", "test-client-id")
+	t.Setenv("PROMUX_OAUTH_CLIENT_SECRET", "test-client-secret")
+
+	_, _, _, cliTokenPath, hubTokenPath, _ := setupHubCLITestEnv(t)
+	future := time.Now().UTC().Add(2 * time.Hour)
+	expired := time.Now().UTC().Add(-1 * time.Hour)
+
+	store := GetStorage()
+	if _, err := store.SaveProfileFromTokenBytes("alpha", makeHubTestTokenJSON(t, "alpha-acc", "alpha-ref", "a@example.com", future, ""), nil, nil, "STANDARD", true, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cliTokenPath, makeHubTestTokenJSON(t, "alpha-acc", "alpha-ref", "a@example.com", future, ""), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hubTokenPath, makeHubTestTokenJSON(t, "alpha-acc", "alpha-ref", "a@example.com", future, "w-next"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveProfileFromTokenBytes("beta", makeHubTestTokenJSON(t, "beta-old", "beta-ref", "b@example.com", expired, ""), nil, nil, "STANDARD", false, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Pre-flight refresh failure must NOT mutate CLI/Hub state or put alpha in cooldown
+	if _, err := executeCommand("next", "--hub", "--no-restart"); !errors.Is(err, auth.ErrTokenRevoked) {
+		t.Fatalf("expected ErrTokenRevoked, got %v", err)
+	}
+	state, _ := store.LoadState()
+	if state.Active == nil || *state.Active != "alpha" || state.HubActive == nil || *state.HubActive != "alpha" {
+		t.Fatalf("expected Active & HubActive to remain alpha, got active=%v hub=%v", state.Active, state.HubActive)
+	}
+	if state.Accounts["alpha"].CooldownUntil != nil {
+		t.Fatalf("expected alpha not put in cooldown on failed next --hub, got %v", state.Accounts["alpha"].CooldownUntil)
+	}
+
+	// 2. Hub token write failure must roll back CLI live token, Active, HubActive, and alpha cooldown
+	failRefresh = false
+	badHubPath := filepath.Join(t.TempDir(), "blocking-dir")
+	if err := os.MkdirAll(badHubPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PROMUX_HUB_TOKEN_FILE", badHubPath)
+	if _, err := executeCommand("next", "--hub", "--no-restart"); err == nil {
+		t.Fatal("expected next --hub to fail when Hub token path is unwritable")
+	}
+	state, _ = store.LoadState()
+	if state.Active == nil || *state.Active != "alpha" || state.HubActive == nil || *state.HubActive != "alpha" {
+		t.Fatalf("expected Active & HubActive rolled back to alpha, got active=%v hub=%v", state.Active, state.HubActive)
+	}
+	if state.Accounts["alpha"].CooldownUntil != nil {
+		t.Fatalf("expected alpha cooldown rolled back to nil, got %v", state.Accounts["alpha"].CooldownUntil)
+	}
+	cliData, _ := auth.ReadTokenData(cliTokenPath)
+	if got := auth.ExtractAccessToken(cliData); got != "alpha-acc" {
+		t.Fatalf("expected CLI live token rolled back to alpha-acc, got %q", got)
+	}
+
+	// 3. Hub-only vault (state.Active == nil, state.HubActive == "alpha") excludes and cooldowns alpha
+	t.Setenv("PROMUX_HUB_TOKEN_FILE", hubTokenPath)
+	if err := store.Transaction(context.Background(), func(s *models.State) error {
+		s.Active = nil
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := executeCommand("next", "--hub", "--no-restart", "--json")
+	if err != nil {
+		t.Fatalf("next --hub on Hub-only vault failed: %v (out: %s)", err, out)
+	}
+	var nextOut map[string]any
+	if err := json.Unmarshal([]byte(out), &nextOut); err != nil {
+		t.Fatalf("unmarshal next --hub JSON failed: %v", err)
+	}
+	if nextOut["success"] != true || nextOut["from_account"] != "alpha" || nextOut["to_account"] != "beta" {
+		t.Fatalf("unexpected next --hub JSON on Hub-only vault: %v", nextOut)
+	}
+	state, _ = store.LoadState()
+	if state.Active == nil || *state.Active != "beta" || state.HubActive == nil || *state.HubActive != "beta" {
+		t.Fatalf("expected both Active & HubActive=beta, got active=%v hub=%v", state.Active, state.HubActive)
+	}
+	if st := state.Accounts["alpha"].State(time.Now().UTC()); st != models.StateCooldown {
+		t.Fatalf("expected Hub-only previous active alpha put on cooldown, got %s", st)
+	}
+
+	// 4. next --hub --json with no remaining standby accounts returns success=false and omits hub
+	out, err = executeCommand("next", "--hub", "--no-restart", "--json")
+	if err != nil {
+		t.Fatalf("next --hub (no standby) failed: %v (out: %s)", err, out)
+	}
+	var noStandbyOut map[string]any
+	if err := json.Unmarshal([]byte(out), &noStandbyOut); err != nil {
+		t.Fatalf("unmarshal next --hub (no standby) JSON failed: %v", err)
+	}
+	if noStandbyOut["success"] != false || noStandbyOut["from_account"] != "beta" || noStandbyOut["to_account"] != nil {
+		t.Fatalf("unexpected next --hub (no standby) JSON: %v", noStandbyOut)
+	}
+	if _, hasHub := noStandbyOut["hub"]; hasHub {
+		t.Fatalf("expected hub field omitted when no standby accounts remain, got %v", noStandbyOut)
 	}
 }

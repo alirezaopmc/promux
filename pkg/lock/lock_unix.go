@@ -10,7 +10,7 @@ import (
 
 func openLockFile(path string) (*os.File, error) {
 	flags := os.O_CREATE | os.O_RDWR | syscall.O_NOFOLLOW
-	return os.OpenFile(path, flags, 0666)
+	return os.OpenFile(path, flags, 0600)
 }
 
 func lockFile(f *os.File, nonBlocking bool) (bool, error) {

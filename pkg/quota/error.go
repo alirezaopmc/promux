@@ -13,6 +13,7 @@ var (
 	codePattern  = regexp.MustCompile(`\(#\d+\)`)
 	htmlTitleRe  = regexp.MustCompile(`(?i)<title>(.*?)</title>`)
 	httpPrefixRe = regexp.MustCompile(`^HTTP\s+(\d+)`)
+	httpAnyRe    = regexp.MustCompile(`HTTP\s+(\d+)`)
 )
 
 // APIError represents a structured error returned by the Google Cloud Code Assist API or OAuth server.
@@ -291,8 +292,7 @@ func extractCleanHTTPErrorFromString(errStr string) string {
 	}
 	if code == 0 {
 		// Try finding any HTTP \d+
-		re := regexp.MustCompile(`HTTP\s+(\d+)`)
-		m := re.FindStringSubmatch(errStr)
+		m := httpAnyRe.FindStringSubmatch(errStr)
 		if len(m) > 1 {
 			_, _ = fmt.Sscanf(m[1], "%d", &code)
 		}

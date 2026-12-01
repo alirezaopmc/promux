@@ -136,9 +136,100 @@ func TestLogWatcherFailoverIntegration(t *testing.T) {
 }
 
 func TestWatcherAutoPrimeConfig(t *testing.T) {
-	w := NewWatcher("/tmp/test", 10*time.Second, true)
+	w := NewLogWatcher(nil, nil, "/tmp/test")
+	w.PollInterval = 10 * time.Second
+	w.AutoPrime = true
 	if !w.AutoPrime {
 		t.Errorf("expected AutoPrime to be true")
+	}
+	if w.PollInterval != 10*time.Second {
+		t.Errorf("expected PollInterval 10s, got %v", w.PollInterval)
+	}
+}
+
+func TestWatcherPrunesDeletedLogOffsets(t *testing.T) {
+	tmpDir := t.TempDir()
+	logDir := filepath.Join(tmpDir, "log")
+	if err := os.MkdirAll(logDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	log1 := filepath.Join(logDir, "session1.log")
+	log2 := filepath.Join(logDir, "session2.log")
+	_ = os.WriteFile(log1, []byte("hello\n"), 0600)
+	_ = os.WriteFile(log2, []byte("world\n"), 0600)
+
+	w := NewLogWatcher(nil, nil, tmpDir)
+	w.InitOffsets()
+	if len(w.offsets) != 2 {
+		t.Fatalf("expected 2 tracked offsets, got %d", len(w.offsets))
+	}
+
+	// Delete session2.log and run once -> offset/inode entry must be pruned
+	_ = os.Remove(log2)
+	if _, err := w.RunOnce(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := w.offsets[log2]; ok {
+		t.Fatalf("expected deleted log2 pruned from offsets")
+	}
+	if _, ok := w.inodes[log2]; ok {
+		t.Fatalf("expected deleted log2 pruned from inodes")
+	}
+}
+
+func TestWatcherRotationViaEmptyFileDoesNotKeepStaleOffset(t *testing.T) {
+	tmpDir := t.TempDir()
+	logPath := filepath.Join(tmpDir, "cli.log")
+
+	msg := "RESOURCE_EXHAUSTED (code 429)\n"
+	if err := os.WriteFile(logPath, []byte(msg), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	w := NewLogWatcher(nil, nil, tmpDir)
+	w.CustomLogs = []string{logPath}
+	w.InitOffsets()
+
+	// Rotate to a new empty file (new inode, size 0)
+	rotatedTmp := filepath.Join(tmpDir, "cli.log.new")
+	if err := os.WriteFile(rotatedTmp, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(rotatedTmp, logPath); err != nil {
+		t.Fatal(err)
+	}
+
+	matches, err := w.RunOnce()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 0 {
+		t.Fatalf("expected 0 matches on empty rotated file, got %d", len(matches))
+	}
+
+	// Write exact same byte length as the previous file into the new rotated file
+	if err := os.WriteFile(logPath, []byte(msg), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	matches, err = w.RunOnce()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 1 || matches[0].Pattern != "RESOURCE_EXHAUSTED" {
+		t.Fatalf("expected RESOURCE_EXHAUSTED detected after rotation through 0-byte file, got %+v", matches)
+	}
+}
+
+func TestMatchQuotaLineStripsANSI(t *testing.T) {
+	colored := "\x1b[31mError: Individual quota reached. Resets in \x1b[1m~2h 15m\x1b[0m.\n"
+	m, ok := MatchQuotaLine(colored)
+	if !ok {
+		t.Fatal("expected ANSI-colored quota line to match")
+	}
+	if m.Pattern != "INDIVIDUAL_QUOTA" || m.ResetHint != "~2h 15m" {
+		t.Fatalf("unexpected match: %+v", m)
 	}
 }
 
@@ -332,5 +423,3 @@ func TestWatcherAutoPrimeBackoff(t *testing.T) {
 		t.Errorf("expected skipFilter to return false for other-acct")
 	}
 }
-
-

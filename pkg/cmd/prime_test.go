@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -30,21 +32,24 @@ func TestPrimeCmdHelp(t *testing.T) {
 }
 
 func TestPrimeCmdFlags(t *testing.T) {
-	cmd := newPrimeCmd()
+	primeCmd, _, err := RootCmd.Find([]string{"prime"})
+	if err != nil {
+		t.Fatalf("failed to find prime command: %v", err)
+	}
 
-	forceFlag := cmd.Flags().Lookup("force")
+	forceFlag := primeCmd.Flags().Lookup("force")
 	if forceFlag == nil || forceFlag.Shorthand != "f" {
 		t.Fatalf("expected --force (-f) flag to be registered")
 	}
 
-	dryRunFlag := cmd.Flags().Lookup("dry-run")
+	dryRunFlag := primeCmd.Flags().Lookup("dry-run")
 	if dryRunFlag == nil || dryRunFlag.Shorthand != "n" {
 		t.Fatalf("expected --dry-run (-n) flag to be registered")
 	}
 
-	jsonFlag := cmd.Flags().Lookup("json")
+	jsonFlag := primeCmd.Flag("json")
 	if jsonFlag == nil {
-		t.Fatalf("expected --json flag to be registered")
+		t.Fatalf("expected --json flag to be inherited on prime command")
 	}
 }
 
@@ -648,4 +653,136 @@ func TestQuotaCmd_PrimeAllAccounts_WithError(t *testing.T) {
 	}
 }
 
+func TestQuotaCmd_PrimeJSONLogsErrorsAndWarningsToStderr(t *testing.T) {
+	setupTestEnv(t)
 
+	if _, err := executeCommand("save", "alpha", "--email", "alpha@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executeCommand("save", "beta", "--email", "beta@example.com"); err != nil {
+		t.Fatal(err)
+	}
+
+	store := GetStorage()
+	cache := quota.NewCache(store.Home)
+	_ = cache.Set("alpha", &models.QuotaSummary{Gemini5hRemaining: 0.9, GeminiWeeklyRemaining: 0.9})
+	_ = cache.Set("beta", &models.QuotaSummary{Gemini5hRemaining: 0.8, GeminiWeeklyRemaining: 0.8})
+
+	t.Run("quota --all --prime --json emits warnings and errors to stderr", func(t *testing.T) {
+		origPrimeAll := primeAllEligibleFunc
+		defer func() { primeAllEligibleFunc = origPrimeAll }()
+
+		primeAllEligibleFunc = func(ctx context.Context, s *storage.StorageEngine, c *quota.QuotaCache, force bool) ([]quota.PrimeResult, error) {
+			return []quota.PrimeResult{
+				{Account: "alpha", Primed: true, Error: "primed successfully, but failed to refresh quota: network blip"},
+				{Account: "beta", Primed: false, Error: "simulated agy failure"},
+			}, nil
+		}
+
+		stdout, stderr, err := executeCommandStreams("quota", "--all", "--prime", "--json")
+		if err != nil {
+			t.Fatalf("quota --all --prime --json failed: %v", err)
+		}
+		var records []AccountQuotaRecord
+		if err := json.Unmarshal([]byte(stdout), &records); err != nil {
+			t.Fatalf("stdout must be pure valid JSON, err=%v raw=%q", err, stdout)
+		}
+		if !strings.Contains(stderr, "primed weekly quota for profile 'alpha'") {
+			t.Fatalf("expected warning for alpha on stderr, got %q", stderr)
+		}
+		if !strings.Contains(stderr, "failed to prime profile 'beta'") {
+			t.Fatalf("expected prime error for beta on stderr, got %q", stderr)
+		}
+	})
+
+	t.Run("quota <acct> --prime --json emits errors/warnings to stderr and surfaces fatal errors", func(t *testing.T) {
+		origPrimeAccount := primeAccountFunc
+		defer func() { primeAccountFunc = origPrimeAccount }()
+
+		// 1. Non-fatal prime failure (res != nil && err != nil)
+		primeAccountFunc = func(ctx context.Context, s *storage.StorageEngine, c *quota.QuotaCache, acct string, f bool) (*quota.PrimeResult, error) {
+			return &quota.PrimeResult{Account: acct, Primed: false, Error: "agy failed"}, errors.New("agy failed")
+		}
+		stdout, stderr, err := executeCommandStreams("quota", "alpha", "--prime", "--json")
+		if err != nil {
+			t.Fatalf("unexpected error on non-fatal prime failure: %v", err)
+		}
+		var qs models.QuotaSummary
+		if err := json.Unmarshal([]byte(stdout), &qs); err != nil {
+			t.Fatalf("stdout must be pure valid JSON, err=%v raw=%q", err, stdout)
+		}
+		if !strings.Contains(stderr, "failed to prime profile 'alpha'") {
+			t.Fatalf("expected prime failure on stderr, got %q", stderr)
+		}
+
+		// 2. Post-prime warning (res.Primed && res.Error != "")
+		primeAccountFunc = func(ctx context.Context, s *storage.StorageEngine, c *quota.QuotaCache, acct string, f bool) (*quota.PrimeResult, error) {
+			return &quota.PrimeResult{Account: acct, Primed: true, Error: "post-prime query warning"}, nil
+		}
+		stdout, stderr, err = executeCommandStreams("quota", "alpha", "--prime", "--json")
+		if err != nil {
+			t.Fatalf("unexpected error on post-prime warning: %v", err)
+		}
+		if err := json.Unmarshal([]byte(stdout), &qs); err != nil {
+			t.Fatalf("stdout must be pure valid JSON, err=%v raw=%q", err, stdout)
+		}
+		if !strings.Contains(stderr, "primed weekly quota for profile 'alpha'") {
+			t.Fatalf("expected post-prime warning on stderr, got %q", stderr)
+		}
+
+		// 3. Non-fatal prime failure with err == nil && !res.Primed && res.Error != ""
+		primeAccountFunc = func(ctx context.Context, s *storage.StorageEngine, c *quota.QuotaCache, acct string, f bool) (*quota.PrimeResult, error) {
+			return &quota.PrimeResult{Account: acct, Primed: false, Error: "quota check failed"}, nil
+		}
+		stdout, stderr, err = executeCommandStreams("quota", "alpha", "--prime", "--json")
+		if err != nil {
+			t.Fatalf("unexpected error on nil-err prime failure: %v", err)
+		}
+		if err := json.Unmarshal([]byte(stdout), &qs); err != nil {
+			t.Fatalf("stdout must be pure valid JSON, err=%v raw=%q", err, stdout)
+		}
+		if !strings.Contains(stderr, "failed to prime profile 'alpha': quota check failed") {
+			t.Fatalf("expected prime error on stderr when err==nil && !Primed && Error!='', got %q", stderr)
+		}
+
+		// 4. Fatal pre-flight error (res == nil && err != nil) surfaces consistently
+		primeAccountFunc = func(ctx context.Context, s *storage.StorageEngine, c *quota.QuotaCache, acct string, f bool) (*quota.PrimeResult, error) {
+			return nil, errors.New("fatal preflight error")
+		}
+		if _, _, err := executeCommandStreams("quota", "alpha", "--prime", "--json"); err == nil || !strings.Contains(err.Error(), "fatal preflight error") {
+			t.Fatalf("expected fatal preflight error surfaced, got %v", err)
+		}
+	})
+}
+
+func TestPrimeCmd_CacheWriteWarningToCmdStderr(t *testing.T) {
+	setupTestEnv(t)
+	if _, err := executeCommand("save", "alpha", "--email", "alpha@example.com"); err != nil {
+		t.Fatal(err)
+	}
+
+	store := GetStorage()
+	// Block store.Home/cache directory creation by placing a regular file at cache path
+	if err := os.WriteFile(filepath.Join(store.Home, "cache"), []byte("blocker"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	origQuery := queryQuotaFunc
+	queryQuotaFunc = func(ctx context.Context, s *storage.StorageEngine, account string) (*models.QuotaSummary, error) {
+		future := time.Now().UTC().Add(48 * time.Hour).Format(time.RFC3339)
+		return &models.QuotaSummary{GeminiWeeklyRemaining: 0.9, GeminiWeeklyReset: &future}, nil
+	}
+	defer func() { queryQuotaFunc = origQuery }()
+
+	stdout, stderr, err := executeCommandStreams("prime", "alpha", "--json")
+	if err != nil {
+		t.Fatalf("prime --json failed: %v", err)
+	}
+	var results []quota.PrimeResult
+	if err := json.Unmarshal([]byte(stdout), &results); err != nil {
+		t.Fatalf("stdout must remain pure JSON when cache write warns, err=%v raw=%q", err, stdout)
+	}
+	if !strings.Contains(stderr, "warning: failed to update quota cache for alpha") {
+		t.Fatalf("expected cache warning written to cmd.ErrOrStderr(), got %q", stderr)
+	}
+}

@@ -9,8 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"sync"
 	"syscall"
-	"time"
 
 	"github.com/creack/pty"
 	"golang.org/x/term"
@@ -25,22 +25,37 @@ func (r *Runner) Exec(ctx context.Context, name string, args []string) error {
 	if err != nil {
 		return fmt.Errorf("failed to start command in PTY: %w", err)
 	}
-	defer func() { _ = ptmx.Close() }()
+
+	sw := newSafeWriter(ptmx)
+	done := make(chan struct{})
+	var wg sync.WaitGroup
 
 	// Handle terminal resizing
-	ch := make(chan os.Signal, 1)
-	signal.Notify(ch, syscall.SIGWINCH)
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGWINCH)
+	wg.Add(1)
 	go func() {
-		for range ch {
-			if err := pty.InheritSize(os.Stdin, ptmx); err != nil {
-				_ = err
+		defer wg.Done()
+		for {
+			select {
+			case <-done:
+				return
+			case <-sigCh:
+				_ = pty.InheritSize(os.Stdin, ptmx)
 			}
 		}
 	}()
-	ch <- syscall.SIGWINCH // Initial resize
+	select {
+	case sigCh <- syscall.SIGWINCH:
+	default:
+	}
+
 	defer func() {
-		signal.Stop(ch)
-		close(ch)
+		signal.Stop(sigCh)
+		close(done)
+		sw.Close()
+		wg.Wait()
+		_ = ptmx.Close()
 	}()
 
 	// Set host terminal into raw mode if stdin is a terminal
@@ -51,23 +66,13 @@ func (r *Runner) Exec(ctx context.Context, name string, args []string) error {
 		}
 	}
 
-	// Stdin -> PTY
+	// Stdin -> PTY (written through safeWriter so it never races with ptmx.Close)
 	go func() {
-		_, _ = io.Copy(ptmx, os.Stdin)
+		_, _ = io.Copy(sw, os.Stdin)
 	}()
 
-	scanner := NewOutputScanner(func(match watcher.LogMatch) {
-		if r.Failover != nil {
-			mins := watcher.ParseResetMinutes(match.ResetHint)
-			res, err := r.Failover.RotateNext("runner: "+match.Pattern, mins)
-			if err == nil && res.Success && r.AutoContinue {
-				// Inject continue after delay
-				go func() {
-					time.Sleep(r.Delay)
-					_, _ = ptmx.Write([]byte("continue\r\n"))
-				}()
-			}
-		}
+	scanner := NewOutputScannerWithDebounce(r.Debounce, func(match watcher.LogMatch) {
+		r.handleQuotaMatch(done, &wg, sw, match)
 	})
 
 	// PTY -> Stdout & Scanner

@@ -3,6 +3,8 @@ package models
 import (
 	"encoding/json"
 	"time"
+
+	"github.com/alirezaopmc/promux/internal/timeutil"
 )
 
 type AccountState string
@@ -26,7 +28,7 @@ type AccountMeta struct {
 }
 
 func (a *AccountMeta) State(now time.Time) AccountState {
-	if !a.Enabled {
+	if a == nil || !a.Enabled {
 		return StateDisabled
 	}
 	if a.CooldownUntil != nil && a.CooldownUntil.After(now) {
@@ -56,14 +58,7 @@ type RotationResult struct {
 	CooldownUntil *time.Time `json:"cooldown_until"`
 }
 
-type SmartRotationResult struct {
-	RotationResult
-	Model              string   `json:"model"`
-	FiveHourRemaining  *float64 `json:"five_hour_remaining"`
-	WeeklyRemaining    *float64 `json:"weekly_remaining"`
-}
-
-// UnmarshalJSON custom unmarshaler for AccountMeta to handle various ISO datetime formats
+// UnmarshalJSON custom unmarshaler for AccountMeta to handle various ISO datetime formats.
 func (a *AccountMeta) UnmarshalJSON(data []byte) error {
 	type Alias AccountMeta
 	aux := &struct {
@@ -84,16 +79,8 @@ func (a *AccountMeta) UnmarshalJSON(data []byte) error {
 		if s == nil || *s == "" {
 			return nil
 		}
-		for _, layout := range []string{
-			time.RFC3339Nano,
-			time.RFC3339,
-			"2006-01-02T15:04:05.999999",
-			"2006-01-02T15:04:05",
-		} {
-			if t, err := time.Parse(layout, *s); err == nil {
-				utc := t.UTC()
-				return &utc
-			}
+		if t, ok := timeutil.ParseISO(*s); ok {
+			return &t
 		}
 		return nil
 	}

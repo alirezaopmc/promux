@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alirezaopmc/promux/internal/fsutil"
 	"github.com/alirezaopmc/promux/pkg/auth"
 	"github.com/alirezaopmc/promux/pkg/config"
 	"github.com/alirezaopmc/promux/pkg/lock"
@@ -47,41 +48,125 @@ var queryQuota = QueryAccountQuota
 
 // QueryAccountQuota queries Google Code Assist API live for the account's quota summary.
 func QueryAccountQuota(ctx context.Context, store *storage.StorageEngine, accountName string) (*models.QuotaSummary, error) {
-	acct, err := store.GetProfile(accountName)
-	if err != nil {
-		return nil, err
+	qs, _, err := QueryAccountQuotaWithDetails(ctx, store, nil, accountName)
+	return qs, err
+}
+
+// QueryAccountQuotaWithDetails queries Google Code Assist API live for the account's quota summary
+// and returns the resolved project ID alongside it.
+func QueryAccountQuotaWithDetails(ctx context.Context, store *storage.StorageEngine, state *models.State, accountName string) (*models.QuotaSummary, string, error) {
+	if store == nil {
+		return nil, "", errors.New("storage engine cannot be nil")
+	}
+	if err := storage.ValidateProfileName(accountName); err != nil {
+		return nil, "", err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
 	}
 
-	vaultToken := filepath.Join(store.AccountsDir, accountName, "antigravity-oauth-token")
-	tokenData, err := auth.ReadTokenData(vaultToken)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read token for %s: %w", accountName, err)
-	}
-
-	accToken := auth.ExtractAccessToken(tokenData)
-	if accToken == "" || auth.IsTokenExpired(tokenData, config.DefaultTokenExpiryBufferSeconds) {
-		_, err := auth.RefreshAccountToken(store, accountName, true)
+	if state == nil {
+		var err error
+		state, err = store.LoadState()
 		if err != nil {
-			return nil, fmt.Errorf("failed to refresh token: %w", err)
+			return nil, "", err
 		}
-		tokenData, _ = auth.ReadTokenData(vaultToken)
-		accToken = auth.ExtractAccessToken(tokenData)
 	}
 
-	client := NewClient(accToken, "", config.GetHTTPTimeout())
+	acct, ok := state.Accounts[accountName]
+	if !ok || acct == nil {
+		return nil, "", fmt.Errorf("%w: %s", storage.ErrAccountNotFound, accountName)
+	}
+
 	projectID := ""
 	if acct.ProjectID != nil {
 		projectID = *acct.ProjectID
 	}
 
+	if state.Active != nil && *state.Active == accountName {
+		if err := auth.SyncLiveToVaultWithContext(ctx, store, accountName); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, projectID, err
+			}
+			fmt.Fprintf(os.Stderr, "warning: failed to sync live token to vault for %s: %v\n", accountName, err)
+		}
+	}
+
+	vaultToken := store.TokenPath(accountName)
+	tokenData, err := auth.ReadTokenData(vaultToken)
+	if err != nil {
+		return nil, projectID, fmt.Errorf("failed to read token for %s: %w", accountName, err)
+	}
+
+	accToken := auth.ExtractAccessToken(tokenData)
+	if accToken == "" || auth.IsTokenExpired(tokenData, config.DefaultTokenExpiryBufferSeconds) {
+		if _, err := auth.RefreshAccountTokenWithContext(ctx, store, accountName, true); err != nil {
+			return nil, projectID, fmt.Errorf("failed to refresh token: %w", err)
+		}
+		tokenData, err = auth.ReadTokenData(vaultToken)
+		if err != nil {
+			return nil, projectID, fmt.Errorf("failed to read refreshed token for %s: %w", accountName, err)
+		}
+		accToken = auth.ExtractAccessToken(tokenData)
+	}
+
+	client := NewClient(accToken, "", config.GetHTTPTimeout())
 	if projectID == "" {
-		meta, err := client.LoadMetadata()
+		meta, err := client.LoadMetadataWithContext(ctx)
 		if err == nil && meta.ProjectID != "" {
 			projectID = meta.ProjectID
 		}
 	}
 
-	return client.GetQuota(projectID)
+	qs, err := client.GetQuotaWithContext(ctx, projectID)
+	if err != nil {
+		return nil, projectID, fmt.Errorf("failed to fetch quota: %w", err)
+	}
+	return qs, projectID, nil
+}
+
+// GetOrQueryQuota returns cached quota if !force and present, otherwise queries live and caches.
+func GetOrQueryQuota(ctx context.Context, store *storage.StorageEngine, cache *QuotaCache, state *models.State, accountName string, force bool) (*models.QuotaSummary, string, bool, error) {
+	if state == nil && store != nil {
+		var err error
+		state, err = store.LoadState()
+		if err != nil {
+			return nil, "", false, err
+		}
+	}
+
+	var projectID string
+	if state != nil {
+		if acct, ok := state.Accounts[accountName]; ok && acct != nil && acct.ProjectID != nil {
+			projectID = *acct.ProjectID
+		}
+	}
+
+	if !force && cache != nil {
+		if cached, ok := cache.Get(accountName); ok {
+			return cached, projectID, true, nil
+		}
+	}
+
+	qs, resolvedProjectID, err := QueryAccountQuotaWithDetails(ctx, store, state, accountName)
+	if err != nil {
+		if resolvedProjectID != "" {
+			projectID = resolvedProjectID
+		}
+		return nil, projectID, false, err
+	}
+	if resolvedProjectID != "" {
+		projectID = resolvedProjectID
+	}
+	if cache != nil && qs != nil {
+		if setErr := cache.Set(accountName, qs); setErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: failed to update quota cache for %s: %v\n", accountName, setErr)
+		}
+	}
+	return qs, projectID, false, nil
 }
 
 // IsEligibleForPrime checks whether an account is eligible for weekly quota priming.
@@ -127,20 +212,31 @@ func PrimeAccount(ctx context.Context, store *storage.StorageEngine, cache *Quot
 	if store == nil {
 		return nil, errors.New("storage engine cannot be nil")
 	}
+	if err := storage.ValidateProfileName(accountName); err != nil {
+		return nil, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	state, err := store.LoadState()
 	if err != nil {
 		return nil, fmt.Errorf("failed to load state: %w", err)
 	}
 
-	_, ok := state.Accounts[accountName]
-	if !ok {
+	if acct, ok := state.Accounts[accountName]; !ok || acct == nil {
 		return nil, fmt.Errorf("%w: %s", storage.ErrAccountNotFound, accountName)
 	}
 
-	vaultToken := filepath.Join(store.AccountsDir, accountName, "antigravity-oauth-token")
-	if _, err := os.Stat(vaultToken); os.IsNotExist(err) {
-		return nil, fmt.Errorf("%w at %s", storage.ErrSrcTokenNotFound, vaultToken)
+	vaultToken := store.TokenPath(accountName)
+	if _, err := os.Stat(vaultToken); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w at %s", storage.ErrSrcTokenNotFound, vaultToken)
+		}
+		return nil, fmt.Errorf("failed to stat token at %s: %w", vaultToken, err)
 	}
 
 	var qs *models.QuotaSummary
@@ -158,7 +254,9 @@ func PrimeAccount(ctx context.Context, store *storage.StorageEngine, cache *Quot
 			}, err
 		}
 		if cache != nil && qs != nil {
-			_ = cache.Set(accountName, qs)
+			if setErr := cache.Set(accountName, qs); setErr != nil {
+				fmt.Fprintf(os.Stderr, "warning: failed to update quota cache for %s: %v\n", accountName, setErr)
+			}
 		}
 	}
 
@@ -178,14 +276,14 @@ func PrimeAccount(ctx context.Context, store *storage.StorageEngine, cache *Quot
 	}
 
 	// Proactively check and refresh token before acquiring store.LockFile.
-	// This avoids deadlocks if auth.RefreshAccountToken needs to perform Tier 2 fallback
-	// which acquires store.LockFile internally.
+	// Pass force=false so RefreshAccountToken syncs any already-fresh live/hub token
+	// into the vault before deciding whether an OAuth refresh is required.
 	tokenData, err := auth.ReadTokenData(vaultToken)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read vault token: %w", err)
 	}
-	if auth.IsTokenExpired(tokenData, config.DefaultTokenExpiryBufferSeconds) {
-		if _, err := auth.RefreshAccountToken(store, accountName, true); err != nil {
+	if auth.ExtractAccessToken(tokenData) == "" || auth.IsTokenExpired(tokenData, config.DefaultTokenExpiryBufferSeconds) {
+		if _, err := auth.RefreshAccountTokenWithContext(ctx, store, accountName, false); err != nil {
 			return nil, fmt.Errorf("failed to refresh token for %s: %w", accountName, err)
 		}
 	}
@@ -197,16 +295,24 @@ func PrimeAccount(ctx context.Context, store *storage.StorageEngine, cache *Quot
 		}
 
 		isActive := curState.Active != nil && *curState.Active == accountName
+		isHubActive := curState.HubActive != nil && *curState.HubActive == accountName
 
 		if isActive {
-			auth.SafeSyncLiveToVault(store, accountName)
+			if err := auth.SyncLiveToVaultLocked(store, curState, accountName); err != nil {
+				return fmt.Errorf("failed to sync live token to vault: %w", err)
+			}
+		}
+		if isHubActive {
+			if err := auth.SyncHubToVaultIfSameAccount(config.HubLiveTokenFile(""), vaultToken); err != nil {
+				return fmt.Errorf("failed to sync hub token to vault: %w", err)
+			}
 		}
 
 		backupPath := store.LiveToken + fmt.Sprintf(".prime_bak_%d_%d", os.Getpid(), time.Now().UnixNano())
 		liveExisted := false
 
 		if !isActive {
-			if err := os.MkdirAll(filepath.Dir(store.LiveToken), 0755); err != nil {
+			if err := fsutil.EnsurePrivateDir(filepath.Dir(store.LiveToken)); err != nil {
 				return fmt.Errorf("failed to create live token directory: %w", err)
 			}
 			if _, err := os.Stat(store.LiveToken); err == nil {
@@ -214,14 +320,22 @@ func PrimeAccount(ctx context.Context, store *storage.StorageEngine, cache *Quot
 				if err := auth.AtomicCopyToken(store.LiveToken, backupPath); err != nil {
 					return fmt.Errorf("failed to backup live token: %w", err)
 				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("failed to stat live token %s: %w", store.LiveToken, err)
 			}
 
 			defer func() {
 				if liveExisted {
-					_ = os.Rename(backupPath, store.LiveToken)
+					if err := os.Rename(backupPath, store.LiveToken); err != nil {
+						fmt.Fprintf(os.Stderr, "warning: failed to restore live token backup %s: %v\n", backupPath, err)
+					}
 				} else {
-					_ = os.Remove(store.LiveToken)
-					_ = os.Remove(backupPath)
+					if err := os.Remove(store.LiveToken); err != nil && !errors.Is(err, os.ErrNotExist) {
+						fmt.Fprintf(os.Stderr, "warning: failed to remove staged live token %s: %v\n", store.LiveToken, err)
+					}
+					if err := os.Remove(backupPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+						fmt.Fprintf(os.Stderr, "warning: failed to remove backup token %s: %v\n", backupPath, err)
+					}
 				}
 			}()
 
@@ -234,7 +348,7 @@ func PrimeAccount(ctx context.Context, store *storage.StorageEngine, cache *Quot
 		// Double-check live token expiry inside lock via native refresh (no store.LockFile re-entry)
 		liveTokenData, err := auth.ReadTokenData(store.LiveToken)
 		if err == nil && auth.IsTokenExpired(liveTokenData, config.DefaultTokenExpiryBufferSeconds) {
-			if _, _, err := auth.RefreshTokenNative(store.LiveToken, liveTokenData); err != nil {
+			if _, _, err := auth.RefreshTokenNativeWithContext(ctx, store.LiveToken, liveTokenData); err != nil {
 				return fmt.Errorf("failed to refresh live token: %w", err)
 			}
 		}
@@ -252,6 +366,12 @@ func PrimeAccount(ctx context.Context, store *storage.StorageEngine, cache *Quot
 			return fmt.Errorf("failed to sync renewed token to vault: %w", err)
 		}
 
+		if isHubActive {
+			if _, err := auth.SyncVaultToHubToken(vaultToken, config.HubLiveTokenFile("")); err != nil {
+				return fmt.Errorf("failed to sync primed token to hub: %w", err)
+			}
+		}
+
 		return nil
 	})
 
@@ -266,10 +386,21 @@ func PrimeAccount(ctx context.Context, store *storage.StorageEngine, cache *Quot
 	newQs, err := queryQuota(ctx, store, accountName)
 	if err != nil {
 		result.Error = fmt.Sprintf("primed successfully, but failed to refresh quota: %v", err)
+		if cache != nil {
+			if invErr := cache.Invalidate(accountName); invErr != nil {
+				fmt.Fprintf(os.Stderr, "warning: failed to invalidate stale quota cache for %s: %v\n", accountName, invErr)
+			}
+		}
 	} else if newQs != nil {
 		result.NewReset = newQs.GeminiWeeklyReset
 		if cache != nil {
-			_ = cache.Set(accountName, newQs)
+			if setErr := cache.Set(accountName, newQs); setErr != nil {
+				fmt.Fprintf(os.Stderr, "warning: failed to update quota cache for %s: %v\n", accountName, setErr)
+			}
+		}
+	} else if cache != nil {
+		if invErr := cache.Invalidate(accountName); invErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: failed to invalidate stale quota cache for %s: %v\n", accountName, invErr)
 		}
 	}
 
@@ -282,6 +413,12 @@ func PrimeAllEligibleWithFilter(ctx context.Context, store *storage.StorageEngin
 	if store == nil {
 		return nil, errors.New("storage engine cannot be nil")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	state, err := store.LoadState()
 	if err != nil {
@@ -293,8 +430,10 @@ func PrimeAllEligibleWithFilter(ctx context.Context, store *storage.StorageEngin
 	}
 
 	names := make([]string, 0, len(state.Accounts))
-	for name := range state.Accounts {
-		names = append(names, name)
+	for name, acct := range state.Accounts {
+		if acct != nil {
+			names = append(names, name)
+		}
 	}
 	sort.Strings(names)
 

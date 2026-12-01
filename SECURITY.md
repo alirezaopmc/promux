@@ -4,26 +4,24 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.4.x   | :white_check_mark: |
-| 0.3.x   | :x:                |
-| 0.2.x   | :x:                |
-| 0.1.x   | :x:                |
+| 1.2.x   | :white_check_mark: |
+| <= 1.1.x | :x:               |
 
 ## Security Model & Token Handling
 
-Promux manages authentication tokens and Cloud Code Assist quota hot-swapping. Its security architecture follows strict local least-privilege standards:
-- **Local Isolation**: Account tokens are stored locally under `~/.promux/accounts/<name>/antigravity-oauth-token` with POSIX `0600` permissions (read/write only by owner).
-- **Atomic Operations**: All file replacements utilize temporary files and atomic `os.replace` to prevent partial reads or torn token states.
-- **Advisory Locking**: All vault operations use `fcntl.flock` to guarantee serialized access.
-- **Client Credentials**: The default OAuth client credentials embedded in Promux correspond to the public desktop client registration for Google Cloud Code / Antigravity CLI. For custom environments or enterprise domains, client credentials can be overridden via `PROMUX_OAUTH_CLIENT_ID` and `PROMUX_OAUTH_CLIENT_SECRET`.
+Promux manages local OAuth credentials and Cloud Code Assist quota hot-swapping in Go with least-privilege filesystem controls:
+
+- **Local Isolation**: Vaulted credentials, cache entries, state files, and lock files are stored under `~/.promux/tools/agy/` with `0700` directory permissions and `0600` file permissions (owner-only read/write on POSIX).
+- **Profile Name Validation**: All vault operations strictly reject path traversal, separators (`/`, `\`), leading `-`/`.`, whitespace, and control characters.
+- **Atomic Operations**: All state, cache, and token writes go through `internal/fsutil` using a `0600` temporary file in the target directory, `fsync`, and atomic `os.Rename`. Corrupt or unreadable `state.json` files fail loudly rather than resetting state.
+- **Advisory Locking**: Vault and cache mutations are serialized via cross-platform advisory file locks (`syscall.Flock` with `O_NOFOLLOW` on POSIX, `LockFileEx` on Windows).
+- **No Embedded OAuth Secrets**: Promux does not hardcode OAuth client credentials in source. Native HTTP token refresh requires `PROMUX_OAUTH_CLIENT_ID` and `PROMUX_OAUTH_CLIENT_SECRET` (or build-time `-ldflags` injection); otherwise Tier 1 fails fast and Promux falls back to headless `agy models` if available.
 
 ## Reporting a Vulnerability
 
 If you discover a security vulnerability in Promux, please **do not report it via a public GitHub issue**.
 
-Instead, report it privately:
-1. Open a private vulnerability report via GitHub's [Security Advisories](https://github.com/alirezaopmc/promux/security/advisories) feature on the repository.
-2. Alternatively, contact the maintainer directly.
+Instead, report it privately via GitHub's [Security Advisories](https://github.com/alirezaopmc/promux/security/advisories) on this repository.
 
 Please include:
 - A description of the issue and potential impact

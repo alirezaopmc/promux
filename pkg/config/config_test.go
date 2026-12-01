@@ -1,8 +1,10 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -25,9 +27,39 @@ func TestConfigPathsEnvOverrides(t *testing.T) {
 		t.Fatalf("expected 12.5s, got %v", GetHTTPTimeout())
 	}
 
-	expectedState := filepath.Join(tmpDir, "tools", "agy", "state.json")
-	if StateFile("agy") != expectedState {
-		t.Fatalf("expected %s, got %s", expectedState, StateFile("agy"))
+	expectedToolHome := filepath.Join(tmpDir, "tools", "agy")
+	if ToolHome("agy") != expectedToolHome {
+		t.Fatalf("expected %s, got %s", expectedToolHome, ToolHome("agy"))
+	}
+}
+
+func TestOAuthClientCredentials(t *testing.T) {
+	t.Setenv("PROMUX_OAUTH_CLIENT_ID", "")
+	t.Setenv("PROMUX_OAUTH_CLIENT_SECRET", "")
+
+	origID, origSecret := DefaultOAuthClientID, DefaultOAuthClientSecret
+	DefaultOAuthClientID, DefaultOAuthClientSecret = "", ""
+	defer func() {
+		DefaultOAuthClientID = origID
+		DefaultOAuthClientSecret = origSecret
+	}()
+
+	if _, _, err := OAuthClientCredentials(); !errors.Is(err, ErrOAuthCredentialsUnset) {
+		t.Fatalf("expected ErrOAuthCredentialsUnset, got %v", err)
+	}
+
+	t.Setenv("PROMUX_OAUTH_CLIENT_ID", "id-only")
+	if _, _, err := OAuthClientCredentials(); !errors.Is(err, ErrOAuthCredentialsUnset) {
+		t.Fatalf("expected ErrOAuthCredentialsUnset when secret missing, got %v", err)
+	}
+
+	t.Setenv("PROMUX_OAUTH_CLIENT_SECRET", "secret-val")
+	id, secret, err := OAuthClientCredentials()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if id != "id-only" || secret != "secret-val" {
+		t.Fatalf("unexpected credentials: %q / %q", id, secret)
 	}
 }
 
@@ -66,6 +98,24 @@ func TestDetectCodeAssistURL(t *testing.T) {
 	expected := "https://daily-cloudcode-pa.googleapis.com"
 	if url != expected {
 		t.Fatalf("expected %s, got %s", expected, url)
+	}
+}
+
+func TestDetectCodeAssistURLLongLine(t *testing.T) {
+	tmpGemini := t.TempDir()
+	logPath := filepath.Join(tmpGemini, "cli.log")
+
+	// Line > 64 KiB default bufio.Scanner max token size
+	longPrefix := strings.Repeat("x", 128*1024)
+	content := longPrefix + " https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist\n"
+	if err := os.WriteFile(logPath, []byte(content), 0644); err != nil {
+		t.Fatalf("failed to write test log: %v", err)
+	}
+
+	url := DetectCodeAssistURL(tmpGemini)
+	expected := "https://daily-cloudcode-pa.googleapis.com"
+	if url != expected {
+		t.Fatalf("expected %s for >64KiB line, got %s", expected, url)
 	}
 }
 

@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -22,25 +23,33 @@ func newWatchCmd() *cobra.Command {
 		Use:   "watch",
 		Short: "Start the real-time background log watcher and failover daemon",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := requireToolCapability("watch"); err != nil {
+				return err
+			}
 			store := GetStorage()
 			fo := failover.New(store)
 			w := watcher.NewLogWatcher(store, fo, store.GeminiHome)
 			w.AutoPrime = autoPrime
 
-			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			ctx, stop := signal.NotifyContext(cmdContext(cmd), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
-			fmt.Println(color.GreenString("Starting Promux log watcher daemon..."))
-			fmt.Printf("Watching logs in: %s\n", store.GeminiHome)
+			out := cmd.OutOrStdout()
+			fmt.Fprintln(out, color.GreenString("Starting Promux log watcher daemon..."))
+			fmt.Fprintf(out, "Watching logs in: %s\n", store.GeminiHome)
 			if autoPrime {
-				fmt.Println(color.CyanString("Auto-priming enabled for weekly quota reset."))
+				fmt.Fprintln(out, color.CyanString("Auto-priming enabled for weekly quota reset."))
 			}
-			fmt.Println("Press Ctrl+C to exit.")
+			fmt.Fprintln(out, "Press Ctrl+C to exit.")
 
-			return w.RunForever(ctx, func(m watcher.LogMatch) {
-				fmt.Printf("[%s] Quota wall detected: %s (reset hint: %s)\n",
+			err := w.RunForever(ctx, func(m watcher.LogMatch) {
+				fmt.Fprintf(out, "[%s] Quota wall detected: %s (reset hint: %s)\n",
 					timeNow(), color.YellowString(m.Pattern), m.ResetHint)
 			})
+			if err != nil && !errors.Is(err, context.Canceled) {
+				return err
+			}
+			return nil
 		},
 	}
 
