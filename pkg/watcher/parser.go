@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/alirezaopmc/promux/pkg/config"
+	"github.com/alirezaopmc/promux/pkg/terminal"
 )
 
 type LogMatch struct {
@@ -20,6 +21,33 @@ var (
 	hoursRegex = regexp.MustCompile(`(\d+)\s*h(?:our)?`)
 	minsRegex  = regexp.MustCompile(`(\d+)\s*m(?:in)?(?:ute)?`)
 )
+
+// MatchQuotaLine inspects a single line (stripping ANSI escape sequences) for known quota wall signatures.
+func MatchQuotaLine(line string) (LogMatch, bool) {
+	clean := terminal.StripANSI(line)
+
+	var pattern string
+	if config.IndividualQuotaRegex.MatchString(clean) {
+		pattern = "INDIVIDUAL_QUOTA"
+	} else if config.ResourceExhaustedRegex.MatchString(clean) {
+		pattern = "RESOURCE_EXHAUSTED"
+	} else if config.WeeklyQuotaRegex.MatchString(clean) {
+		pattern = "WEEKLY_QUOTA"
+	}
+	if pattern == "" {
+		return LogMatch{}, false
+	}
+
+	var hint string
+	if sub := config.ResetHintRegex.FindStringSubmatch(clean); len(sub) > 1 {
+		hint = sub[1]
+	}
+	return LogMatch{
+		Pattern:   pattern,
+		Line:      clean,
+		ResetHint: hint,
+	}, true
+}
 
 func ParseResetMinutes(hint string) int {
 	if hint == "" {

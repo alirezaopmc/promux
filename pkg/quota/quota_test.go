@@ -1,7 +1,9 @@
 package quota
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -117,7 +119,7 @@ func TestQuotaClientMock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMetadata failed: %v", err)
 	}
-	if meta.ProjectID != "test-project-123" || meta.Tier != "tier-pro" {
+	if meta.ProjectID != "test-project-123" {
 		t.Fatalf("unexpected metadata: %+v", meta)
 	}
 
@@ -127,12 +129,6 @@ func TestQuotaClientMock(t *testing.T) {
 	}
 	if qs.Gemini5hRemaining != 0.85 || qs.GeminiWeeklyRemaining != 0.95 {
 		t.Fatalf("unexpected gemini quota: %+v", qs)
-	}
-	if qs.MinShortWindow() != 0.85 {
-		t.Fatalf("expected MinShortWindow 0.85, got %f", qs.MinShortWindow())
-	}
-	if qs.MinWeekly() != 0.95 {
-		t.Fatalf("expected MinWeekly 0.95, got %f", qs.MinWeekly())
 	}
 }
 
@@ -444,7 +440,7 @@ func TestQuotaClientSymmetricFallback_FromDailyToProd(t *testing.T) {
 		}, nil
 	})
 
-	resp, err := client.post("/test", map[string]any{})
+	resp, err := client.post(context.Background(), "/test", map[string]any{})
 	if err != nil {
 		t.Fatalf("expected post fallback to succeed, got error: %v", err)
 	}
@@ -486,7 +482,7 @@ func TestQuotaClientSymmetricFallback_FromProdToDaily(t *testing.T) {
 		}, nil
 	})
 
-	resp, err := client.post("/test", map[string]any{})
+	resp, err := client.post(context.Background(), "/test", map[string]any{})
 	if err != nil {
 		t.Fatalf("expected post fallback to succeed, got error: %v", err)
 	}
@@ -520,7 +516,7 @@ func TestQuotaClientSymmetricFallback_AuthErrorsDoNotFallback(t *testing.T) {
 		}, nil
 	})
 
-	_, err := client.post("/test", map[string]any{})
+	_, err := client.post(context.Background(), "/test", map[string]any{})
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
@@ -574,5 +570,62 @@ func TestQuotaClientGeminiWeeklyDoesNotClobber5h(t *testing.T) {
 	}
 	if qs.GeminiWeeklyReset == nil || *qs.GeminiWeeklyReset != resetWeekly {
 		t.Fatalf("expected GeminiWeeklyReset=%s, got %v", resetWeekly, qs.GeminiWeeklyReset)
+	}
+}
+
+func TestQuotaClientContextCancellation(t *testing.T) {
+	hits := 0
+	client := NewClient("mock-token", config.FallbackCodeAssistBaseURL, 5*time.Second)
+	client.HTTPClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hits++
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := client.LoadMetadataWithContext(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from LoadMetadataWithContext, got %v", err)
+	}
+	if _, err := client.GetQuotaWithContext(ctx, "proj-1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from GetQuotaWithContext, got %v", err)
+	}
+	if hits != 0 {
+		t.Fatalf("expected 0 HTTP hits when context already canceled, got %d", hits)
+	}
+
+	// Verify active request cancellation stops fallback attempts immediately
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	client2 := NewClient("mock-token", config.FallbackCodeAssistBaseURL, 5*time.Second)
+	hits2 := 0
+	client2.HTTPClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hits2++
+		cancel2()
+		return nil, req.Context().Err()
+	})
+	if _, err := client2.GetQuotaWithContext(ctx2, "proj-1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on in-flight cancellation, got %v", err)
+	}
+	if hits2 != 1 {
+		t.Fatalf("expected no fallback request after context cancel, got %d hits", hits2)
+	}
+
+	// Verify context cancellation during optional UserQuotaEndpoint enrichment still surfaces context.Canceled
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	client3 := NewClient("mock-token", "https://prod.example.com", 5*time.Second)
+	client3.HTTPClient.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if strings.Contains(req.URL.Path, "retrieveUserQuotaSummary") {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"groups":[]}`)),
+				Header:     make(http.Header),
+			}, nil
+		}
+		cancel3()
+		return nil, req.Context().Err()
+	})
+	if _, err := client3.GetQuotaWithContext(ctx3, "proj-1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled when canceled during enrichment, got %v", err)
 	}
 }

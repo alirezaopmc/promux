@@ -1,7 +1,7 @@
 package cmd
 
 import (
-	"encoding/json"
+	"fmt"
 
 	"github.com/spf13/cobra"
 )
@@ -12,10 +12,10 @@ func newVersionCmd() *cobra.Command {
 		Short: "Print the Promux CLI version",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if JSONOut {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]string{"version": Version})
+				return writeJSON(cmd.OutOrStdout(), map[string]string{"version": Version})
 			}
-			cmd.Printf("promux version %s\n", Version)
-			return nil
+			_, err := fmt.Fprintf(cmd.OutOrStdout(), "promux version %s\n", Version)
+			return err
 		},
 	}
 }

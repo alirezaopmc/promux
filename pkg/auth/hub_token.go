@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"path/filepath"
 
+	"github.com/alirezaopmc/promux/internal/fsutil"
 	"github.com/alirezaopmc/promux/pkg/storage"
 )
 
@@ -39,38 +39,6 @@ func generateWriterID() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-func writeJSONAtomic(targetPath string, data RawTokenData) error {
-	if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
-		return err
-	}
-	tmpPath := targetPath + ".tmp"
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	enc := json.NewEncoder(f)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
-}
-
 // SyncVaultToHubToken writes a vault token to the Hub live token path, preserving any existing writer_id
 // or generating a new 43-character URL-safe writer_id if none is present.
 func SyncVaultToHubToken(vaultTokenPath, hubTokenPath string) (string, error) {
@@ -97,7 +65,7 @@ func SyncVaultToHubToken(vaultTokenPath, hubTokenPath string) (string, error) {
 
 	out := maps.Clone(vaultData)
 	out["writer_id"] = writerID
-	if err := writeJSONAtomic(hubTokenPath, out); err != nil {
+	if err := fsutil.WriteJSONAtomic(hubTokenPath, out); err != nil {
 		return "", fmt.Errorf("failed to write hub token: %w", err)
 	}
 	return writerID, nil
@@ -159,7 +127,7 @@ func SyncHubToVaultIfSameAccount(hubTokenPath, vaultTokenPath string) error {
 	}
 	clean := maps.Clone(hubData)
 	delete(clean, "writer_id")
-	return writeJSONAtomic(vaultTokenPath, clean)
+	return fsutil.WriteJSONAtomic(vaultTokenPath, clean)
 }
 
 // CheckHubSyncStatus compares the Hub live token against the tracked HubActive profile in the vault.
@@ -167,7 +135,7 @@ func CheckHubSyncStatus(store *storage.StorageEngine, hubTokenPath string) (*Hub
 	info := &HubSyncInfo{State: HubSyncMissing}
 	hubData, err := ReadTokenData(hubTokenPath)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return info, nil
 		}
 		return nil, err
@@ -184,7 +152,7 @@ func CheckHubSyncStatus(store *storage.StorageEngine, hubTokenPath string) (*Hub
 		info.State = HubSyncUntracked
 		return info, nil
 	}
-	vaultPath := filepath.Join(store.AccountsDir, *state.HubActive, "antigravity-oauth-token")
+	vaultPath := store.TokenPath(*state.HubActive)
 	vaultData, err := ReadTokenData(vaultPath)
 	if err != nil {
 		info.State = HubSyncOutOfSync

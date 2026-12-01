@@ -5,8 +5,8 @@ Thank you for your interest in contributing to Promux! We welcome bug reports, f
 ## Philosophy & Architecture Guidelines
 
 Promux is intentionally designed around these core principles:
-1. **Zero External Runtime Dependencies**: Promux is compiled to a standalone static binary with zero external runtime requirements.
-2. **POSIX Safety & Concurrency**: All file mutations touching credentials or state must use atomic writes (`.tmp` + `os.Rename`), strict file permissions (`0600` for tokens, `0700` for directories), and cross-platform advisory file locking (`pkg/lock`).
+1. **Zero External Runtime Dependencies**: Promux compiles to a standalone static Go binary with zero external runtime requirements.
+2. **POSIX Safety & Concurrency**: All file mutations touching credentials, cache, or state must use `internal/fsutil` atomic writes (`.tmp` + `fsync` + `os.Rename`), strict permissions (`0600` for files, `0700` for directories), and cross-platform advisory file locking (`pkg/lock`).
 3. **Session Continuity**: Never overwrite or disrupt conversations, histories, or project context belonging to the host CLI (`agy`).
 
 ## Development Setup
@@ -18,7 +18,7 @@ Promux is intentionally designed around these core principles:
    ```
 
 2. **Verify Go installation**:
-   Promux requires Go 1.24 or higher:
+   Promux requires Go 1.26 or higher:
    ```bash
    go version
    ```
@@ -27,7 +27,7 @@ Promux is intentionally designed around these core principles:
    ```bash
    make build
    # Or directly:
-   go build -ldflags="-s -w" -o bin/promux ./cmd/promux
+   CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/promux ./cmd/promux
    ```
 
 4. **Install locally** (optional):
@@ -36,28 +36,28 @@ Promux is intentionally designed around these core principles:
    # Installs to ~/.local/bin/promux
    ```
 
-## Running Tests
+## Running Tests & Checks
 
 Run the full test suite with the race detector enabled:
 ```bash
-make test
-# Or directly:
 go test -v -race ./...
 ```
 
-Run static analysis:
+Run static analysis and formatting checks:
 ```bash
-make vet
-# Or directly:
 go vet ./...
+gofmt -l .
 ```
 
 Run focused tests for specific packages:
 ```bash
 go test -v -race ./pkg/lock/...
 go test -v -race ./pkg/storage/...
+go test -v -race ./pkg/auth/...
 go test -v -race ./pkg/quota/...
 go test -v -race ./pkg/failover/...
+go test -v -race ./pkg/hub/...
+go test -v -race ./pkg/runner/...
 go test -v -race ./pkg/watcher/...
 go test -v -race ./pkg/cmd/...
 ```
@@ -66,14 +66,11 @@ go test -v -race ./pkg/cmd/...
 
 When making changes to commands or flags, verify shell completion generation:
 ```bash
-# Validate bash completion script syntax
 bash -n <(./bin/promux completion bash)
-
-# Validate zsh completion script syntax (if zsh is available)
 zsh -n <(./bin/promux completion zsh)
 ```
 
-Before submitting a pull request, ensure all tests pass with zero warnings, errors, or data races.
+Before submitting a pull request, ensure all tests pass with zero warnings, errors, unformatted files, or data races.
 
 ## Submitting a Pull Request
 

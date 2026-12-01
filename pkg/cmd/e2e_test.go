@@ -641,6 +641,8 @@ func TestE2E_CLIRefresh(t *testing.T) {
 	defer mockOAuthServer.Close()
 
 	t.Setenv("PROMUX_OAUTH_TOKEN_URL", mockOAuthServer.URL)
+	t.Setenv("PROMUX_OAUTH_CLIENT_ID", "test-oauth-client-id")
+	t.Setenv("PROMUX_OAUTH_CLIENT_SECRET", "test-oauth-client-secret")
 
 	// Save profile with future expiry
 	out, err := executeCommand("save", "token-user", "--email", "token@example.com")
@@ -878,4 +880,139 @@ func TestE2E_CLIErrorHandling(t *testing.T) {
 			t.Fatalf("expected rotation success to be false, got: %+v", res)
 		}
 	})
+}
+
+func TestE2E_CLIRefreshJSON_NextCooldownDisplay_AndToolValidation(t *testing.T) {
+	setupTestEnv(t)
+
+	mockOAuthServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "json-refreshed-token",
+			"expires_in":   3600,
+		})
+	}))
+	defer mockOAuthServer.Close()
+
+	t.Setenv("PROMUX_OAUTH_TOKEN_URL", mockOAuthServer.URL)
+	t.Setenv("PROMUX_OAUTH_CLIENT_ID", "test-client-id")
+	t.Setenv("PROMUX_OAUTH_CLIENT_SECRET", "test-client-secret")
+
+	if _, err := executeCommand("save", "alpha"); err != nil {
+		t.Fatalf("save alpha failed: %v", err)
+	}
+	if _, err := executeCommand("save", "beta"); err != nil {
+		t.Fatalf("save beta failed: %v", err)
+	}
+
+	// 1. promux refresh --json
+	out, err := executeCommand("refresh", "alpha", "--force", "--json")
+	if err != nil {
+		t.Fatalf("refresh --json failed: %v (out: %s)", err, out)
+	}
+	var refreshRes struct {
+		Account   string `json:"account"`
+		Refreshed bool   `json:"refreshed"`
+	}
+	if err := json.Unmarshal([]byte(out), &refreshRes); err != nil {
+		t.Fatalf("failed to parse refresh --json: %v (raw: %q)", err, out)
+	}
+	if refreshRes.Account != "alpha" || !refreshRes.Refreshed {
+		t.Fatalf("unexpected refresh --json result: %+v", refreshRes)
+	}
+
+	// 2. promux next --cooldown 0 displays effective 60m cooldown
+	out, err = executeCommand("next", "--cooldown", "0")
+	if err != nil {
+		t.Fatalf("next --cooldown 0 failed: %v (out: %s)", err, out)
+	}
+	if !strings.Contains(out, "(cooldown: 60m)") {
+		t.Fatalf("expected '(cooldown: 60m)' in output when --cooldown 0 clamped, got: %q", out)
+	}
+
+	// 3. Unknown tool rejected cleanly without creating bogus tool dir
+	if _, err := executeCommand("-t", "bogus", "list"); err == nil || !strings.Contains(err.Error(), "unknown tool") {
+		t.Fatalf("expected unknown tool error for -t bogus, got: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(os.Getenv("PROMUX_HOME"), "tools", "bogus")); !os.IsNotExist(statErr) {
+		t.Fatalf("bogus tool directory should not have been created")
+	}
+
+	// 4. Planned tools reject unimplemented capabilities clearly
+	for _, args := range [][]string{
+		{"-t", "claude", "list"},
+		{"-t", "claude", "quota"},
+		{"-t", "codex", "watch"},
+		{"-t", "cursor", "prime"},
+	} {
+		if _, err := executeCommand(args...); err == nil || !strings.Contains(err.Error(), "does not support") {
+			t.Fatalf("expected unsupported capability error for %v, got: %v", args, err)
+		}
+	}
+
+	// 5. Global --json works with prime (no shadowing flag)
+	if out, err := executeCommand("--json", "prime", "--dry-run"); err != nil && !strings.Contains(err.Error(), "not found") {
+		// In this test there's no quota mock server, so prime --dry-run will query quota or record error in JSON array
+		t.Fatalf("unexpected command error for --json prime --dry-run: %v (out: %s)", err, out)
+	}
+
+	// 6. Cached quota --all --json preserves project_id and accurate cached flag
+	mockQuota := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1internal:retrieveUserQuotaSummary" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"groups": []any{}})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer mockQuota.Close()
+	t.Setenv("PROMUX_CODE_ASSIST_URL", mockQuota.URL)
+
+	if _, err := executeCommand("save", "all", "--project", "literal-all-proj"); err != nil {
+		t.Fatalf("save 'all' failed: %v", err)
+	}
+	// First call: live (cached=false)
+	out, err = executeCommand("quota", "--all", "--refresh", "--json")
+	if err != nil {
+		t.Fatalf("quota --all --refresh --json failed: %v", err)
+	}
+	var recs []AccountQuotaRecord
+	if err := json.Unmarshal([]byte(out), &recs); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	for _, r := range recs {
+		if r.Cached {
+			t.Fatalf("expected cached=false on --refresh, got %+v", r)
+		}
+		if r.Account == "all" && r.ProjectID != "literal-all-proj" {
+			t.Fatalf("expected project_id preserved on live query, got %+v", r)
+		}
+	}
+
+	// Second call: cached (cached=true, project_id still preserved!)
+	out, err = executeCommand("quota", "--all", "--json")
+	if err != nil {
+		t.Fatalf("quota --all --json cached failed: %v", err)
+	}
+	if err := json.Unmarshal([]byte(out), &recs); err != nil {
+		t.Fatalf("unmarshal cached failed: %v", err)
+	}
+	for _, r := range recs {
+		if !r.Cached {
+			t.Fatalf("expected cached=true on second call, got %+v", r)
+		}
+		if r.Account == "all" && r.ProjectID != "literal-all-proj" {
+			t.Fatalf("expected project_id preserved on cache hit, got %+v", r)
+		}
+	}
+
+	// Literal profile named "all" can be inspected by positional arg when it exists
+	out, err = executeCommand("quota", "all", "--json")
+	if err != nil {
+		t.Fatalf("quota all (literal profile) --json failed: %v", err)
+	}
+	var singleQS models.QuotaSummary
+	if err := json.Unmarshal([]byte(out), &singleQS); err != nil {
+		t.Fatalf("expected single QuotaSummary JSON for literal 'all' profile, got error %v (raw: %q)", err, out)
+	}
 }

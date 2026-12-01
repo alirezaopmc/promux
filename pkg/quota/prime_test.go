@@ -397,6 +397,8 @@ func TestPrimeAccount_ExpiredTokenRefreshedWithoutDeadlock(t *testing.T) {
 	defer mockOAuth.Close()
 
 	t.Setenv("PROMUX_OAUTH_TOKEN_URL", mockOAuth.URL)
+	t.Setenv("PROMUX_OAUTH_CLIENT_ID", "test-client-id")
+	t.Setenv("PROMUX_OAUTH_CLIENT_SECRET", "test-client-secret")
 
 	store, cache := setupTestStorage(t)
 
@@ -523,3 +525,280 @@ func TestPrimeAllEligibleWithFilter(t *testing.T) {
 	}
 }
 
+func TestPrimeAccount_SyncsHubActiveToken(t *testing.T) {
+	store, cache := setupTestStorage(t)
+	hubDir := t.TempDir()
+	hubTokenPath := filepath.Join(hubDir, "jetski-standalone-oauth-token")
+	t.Setenv("PROMUX_HUB_TOKEN_FILE", hubTokenPath)
+
+	// CLI active = alpha, Hub active = beta
+	writeTestToken(t, store.LiveToken, "alpha-tok")
+	if _, err := store.SaveProfile("alpha", nil, nil, "STANDARD"); err != nil {
+		t.Fatal(err)
+	}
+	betaBytes, _ := json.Marshal(map[string]any{
+		"token": map[string]any{
+			"access_token":  "beta-old-tok",
+			"refresh_token": "refresh-beta",
+			"expiry":        time.Now().UTC().Add(1 * time.Hour).Format(time.RFC3339),
+		},
+	})
+	if _, err := store.SaveProfileFromTokenBytes("beta", betaBytes, nil, nil, "STANDARD", false, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write existing Hub live token with writer_id that must be preserved
+	hubBytes, _ := json.Marshal(map[string]any{
+		"writer_id": "preserve-writer-id",
+		"token": map[string]any{
+			"access_token":  "beta-old-tok",
+			"refresh_token": "refresh-beta",
+			"expiry":        time.Now().UTC().Add(1 * time.Hour).Format(time.RFC3339),
+		},
+	})
+	if err := os.WriteFile(hubTokenPath, hubBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	origRunAgy := runAgyPrime
+	runAgyPrime = func(ctx context.Context) error {
+		// Simulate agy updating store.LiveToken with renewed access_token
+		renewed, _ := json.Marshal(map[string]any{
+			"token": map[string]any{
+				"access_token":  "beta-primed-renewed",
+				"refresh_token": "refresh-beta",
+				"expiry":        time.Now().UTC().Add(2 * time.Hour).Format(time.RFC3339),
+			},
+		})
+		return os.WriteFile(store.LiveToken, renewed, 0600)
+	}
+	defer func() { runAgyPrime = origRunAgy }()
+
+	newReset := time.Now().UTC().Add(168 * time.Hour).Format(time.RFC3339)
+	origQueryQuota := queryQuota
+	queryQuota = func(ctx context.Context, s *storage.StorageEngine, account string) (*models.QuotaSummary, error) {
+		return &models.QuotaSummary{
+			GeminiWeeklyRemaining: 0.999,
+			GeminiWeeklyReset:     &newReset,
+		}, nil
+	}
+	defer func() { queryQuota = origQueryQuota }()
+
+	res, err := PrimeAccount(context.Background(), store, cache, "beta", true)
+	if err != nil {
+		t.Fatalf("PrimeAccount failed: %v", err)
+	}
+	if !res.Primed {
+		t.Fatalf("expected beta to be primed")
+	}
+
+	// Hub live token must have renewed access token AND preserved writer_id
+	hubData, err := auth.ReadTokenData(hubTokenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := auth.ExtractAccessToken(hubData); got != "beta-primed-renewed" {
+		t.Fatalf("expected Hub live token updated to 'beta-primed-renewed', got %q", got)
+	}
+	if hubData["writer_id"] != "preserve-writer-id" {
+		t.Fatalf("expected writer_id preserved, got %v", hubData["writer_id"])
+	}
+
+	// CLI live token must still belong to alpha
+	cliData, err := auth.ReadTokenData(store.LiveToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := auth.ExtractAccessToken(cliData); got != "alpha-tok" {
+		t.Fatalf("expected CLI live token restored to 'alpha-tok', got %q", got)
+	}
+}
+
+func TestPrimeAccount_SkipsOAuthRefreshWhenLiveTokenAlreadyFresh(t *testing.T) {
+	oauthHits := 0
+	mockOAuth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		oauthHits++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer mockOAuth.Close()
+
+	t.Setenv("PROMUX_OAUTH_TOKEN_URL", mockOAuth.URL)
+	t.Setenv("PROMUX_OAUTH_CLIENT_ID", "test-client-id")
+	t.Setenv("PROMUX_OAUTH_CLIENT_SECRET", "test-client-secret")
+
+	store, cache := setupTestStorage(t)
+
+	// Save active account alpha with an expired vault token, while LiveToken already holds a fresh token
+	expiredBytes, _ := json.Marshal(map[string]any{
+		"token": map[string]any{
+			"access_token":  "stale-vault-tok",
+			"refresh_token": "shared-refresh",
+			"expiry":        "2020-01-01T00:00:00Z",
+		},
+	})
+	if _, err := store.SaveProfileFromTokenBytes("alpha", expiredBytes, nil, nil, "STANDARD", true, false); err != nil {
+		t.Fatal(err)
+	}
+	freshBytes, _ := json.Marshal(map[string]any{
+		"token": map[string]any{
+			"access_token":  "fresh-live-tok",
+			"refresh_token": "shared-refresh",
+			"expiry":        time.Now().UTC().Add(2 * time.Hour).Format(time.RFC3339),
+		},
+	})
+	if err := os.MkdirAll(filepath.Dir(store.LiveToken), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(store.LiveToken, freshBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	origRunAgy := runAgyPrime
+	runAgyPrime = func(ctx context.Context) error { return nil }
+	defer func() { runAgyPrime = origRunAgy }()
+
+	newReset := time.Now().UTC().Add(168 * time.Hour).Format(time.RFC3339)
+	origQueryQuota := queryQuota
+	queryQuota = func(ctx context.Context, s *storage.StorageEngine, account string) (*models.QuotaSummary, error) {
+		return &models.QuotaSummary{
+			GeminiWeeklyRemaining: 0.999,
+			GeminiWeeklyReset:     &newReset,
+		}, nil
+	}
+	defer func() { queryQuota = origQueryQuota }()
+
+	res, err := PrimeAccount(context.Background(), store, cache, "alpha", true)
+	if err != nil {
+		t.Fatalf("PrimeAccount failed: %v", err)
+	}
+	if !res.Primed {
+		t.Fatalf("expected alpha primed")
+	}
+	if oauthHits != 0 {
+		t.Fatalf("expected 0 OAuth refresh requests when LiveToken is already fresh, got %d", oauthHits)
+	}
+}
+
+func TestPrimeAccount_InvalidatesStaleCacheOnPostPrimeQueryFailureOrNil(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		queryFn   func(context.Context, *storage.StorageEngine, string) (*models.QuotaSummary, error)
+		wantError bool
+	}{
+		{
+			name: "post-prime query error",
+			queryFn: func(ctx context.Context, s *storage.StorageEngine, account string) (*models.QuotaSummary, error) {
+				return nil, errors.New("temporary network error")
+			},
+			wantError: true,
+		},
+		{
+			name: "post-prime query nil summary",
+			queryFn: func(ctx context.Context, s *storage.StorageEngine, account string) (*models.QuotaSummary, error) {
+				return nil, nil
+			},
+			wantError: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, cache := setupTestStorage(t)
+			writeTestToken(t, store.LiveToken, "alpha-tok")
+			if _, err := store.SaveProfile("alpha", nil, nil, "STANDARD"); err != nil {
+				t.Fatal(err)
+			}
+
+			past := time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339)
+			if err := cache.Set("alpha", &models.QuotaSummary{
+				GeminiWeeklyRemaining: 1.0,
+				GeminiWeeklyReset:     &past,
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			origRunAgy := runAgyPrime
+			runAgyPrime = func(ctx context.Context) error { return nil }
+			defer func() { runAgyPrime = origRunAgy }()
+
+			origQueryQuota := queryQuota
+			queryQuota = tc.queryFn
+			defer func() { queryQuota = origQueryQuota }()
+
+			res, err := PrimeAccount(context.Background(), store, cache, "alpha", false)
+			if err != nil {
+				t.Fatalf("expected nil error when prime succeeded, got %v", err)
+			}
+			if !res.Primed {
+				t.Fatalf("expected Primed=true, got %+v", res)
+			}
+			if tc.wantError && res.Error == "" {
+				t.Fatalf("expected non-empty warning error in PrimeResult")
+			}
+
+			if cached, ok := cache.Get("alpha"); ok || cached != nil {
+				t.Fatalf("expected stale pre-prime cache to be invalidated, still got %+v", cached)
+			}
+		})
+	}
+}
+
+func TestPrimeAndQueryHandleNilAccountMetaAndCanceledContext(t *testing.T) {
+	store, cache := setupTestStorage(t)
+	writeTestToken(t, store.LiveToken, "alpha-tok")
+	if _, err := store.SaveProfile("alpha", nil, nil, "STANDARD"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Transaction(context.Background(), func(state *models.State) error {
+		state.Accounts["ghost"] = nil
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := QueryAccountQuotaWithDetails(context.Background(), store, nil, "ghost"); !errors.Is(err, storage.ErrAccountNotFound) {
+		t.Fatalf("expected ErrAccountNotFound for nil AccountMeta in QueryAccountQuotaWithDetails, got %v", err)
+	}
+	if _, err := PrimeAccount(context.Background(), store, cache, "ghost", false); !errors.Is(err, storage.ErrAccountNotFound) {
+		t.Fatalf("expected ErrAccountNotFound for nil AccountMeta in PrimeAccount, got %v", err)
+	}
+
+	// PrimeAllEligible must skip nil entries cleanly without panicking
+	future := time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339)
+	_ = cache.Set("alpha", &models.QuotaSummary{GeminiWeeklyRemaining: 0.9, GeminiWeeklyReset: &future})
+	results, err := PrimeAllEligible(context.Background(), store, cache, false)
+	if err != nil {
+		t.Fatalf("PrimeAllEligible failed with nil AccountMeta in state: %v", err)
+	}
+	if len(results) != 1 || results[0].Account != "alpha" {
+		t.Fatalf("expected only alpha in PrimeAllEligible results, got %+v", results)
+	}
+
+	// Pre-canceled context returns context.Canceled immediately in QueryAccountQuotaWithDetails, PrimeAccount, and PrimeAllEligible
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := QueryAccountQuotaWithDetails(ctx, store, nil, "alpha"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from QueryAccountQuotaWithDetails, got %v", err)
+	}
+	if _, err := PrimeAccount(ctx, store, cache, "alpha", true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from PrimeAccount, got %v", err)
+	}
+	if _, err := PrimeAllEligible(ctx, store, cache, false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from PrimeAllEligible, got %v", err)
+	}
+
+	// nil context in PrimeAccount must not panic (defaults to context.Background())
+	origRunAgy := runAgyPrime
+	runAgyPrime = func(c context.Context) error { return nil }
+	defer func() { runAgyPrime = origRunAgy }()
+	origQueryQuota := queryQuota
+	queryQuota = func(c context.Context, s *storage.StorageEngine, account string) (*models.QuotaSummary, error) {
+		return &models.QuotaSummary{GeminiWeeklyRemaining: 0.9, GeminiWeeklyReset: &future}, nil
+	}
+	defer func() { queryQuota = origQueryQuota }()
+
+	//nolint:staticcheck // intentionally testing nil context guard
+	res, err := PrimeAccount(nil, store, cache, "alpha", true)
+	if err != nil || res == nil || !res.Primed {
+		t.Fatalf("expected PrimeAccount(nil, ...) to succeed cleanly, got res=%+v err=%v", res, err)
+	}
+}

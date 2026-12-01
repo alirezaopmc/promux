@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/fatih/color"
 	"github.com/spf13/cobra"
 
 	"github.com/alirezaopmc/promux/pkg/config"
@@ -11,12 +12,18 @@ import (
 )
 
 var (
-	Version   = "1.2.1"
-	ToolName  = "agy"
-	JSONOut   = false
-	DebugMode = false
-	Verbose   = false
+	Version  = "1.2.1"
+	ToolName = "agy"
+	JSONOut  = false
+	Verbose  = false
+	NoColor  = false
 )
+
+func applyColorFlags() {
+	if NoColor || os.Getenv("NO_COLOR") != "" {
+		color.NoColor = true
+	}
+}
 
 func GetStorage() *storage.StorageEngine {
 	toolHome := config.ToolHome(ToolName)
@@ -24,19 +31,27 @@ func GetStorage() *storage.StorageEngine {
 }
 
 var RootCmd = &cobra.Command{
-	Use:   "promux [tool] [command]",
-	Short: "Promux: AI CLI Profile Multiplexer & Quota Failover Daemon",
-	Long: `Promux is an extensible, zero-runtime-dependency profile multiplexer
-and quota-aware failover engine for developer AI CLI tools (Antigravity, Claude, Codex, Cursor).`,
+	Use:     "promux",
+	Version: Version,
+	Short:   "Promux: Antigravity CLI Profile Multiplexer & Quota Failover Daemon",
+	Long: `Promux is a zero-runtime-dependency profile multiplexer, quota inspector,
+and autonomous failover engine for Google Antigravity CLI (agy) and Antigravity Hub.`,
 	SilenceUsage:  true,
 	SilenceErrors: true,
+	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+		applyColorFlags()
+		return validateToolName(ToolName)
+	},
 }
 
 func init() {
-	RootCmd.PersistentFlags().StringVarP(&ToolName, "tool", "t", "agy", "Target tool (agy, claude, codex, cursor)")
+	RootCmd.Version = Version
+	RootCmd.SetVersionTemplate("promux version {{.Version}}\n")
+
+	RootCmd.PersistentFlags().StringVarP(&ToolName, "tool", "t", "agy", "Target tool (agy; planned: claude, codex, cursor)")
 	RootCmd.PersistentFlags().BoolVar(&JSONOut, "json", false, "Output results in JSON format")
-	RootCmd.PersistentFlags().BoolVar(&DebugMode, "debug", false, "Enable debug output")
 	RootCmd.PersistentFlags().BoolVarP(&Verbose, "verbose", "v", false, "Enable verbose output")
+	RootCmd.PersistentFlags().BoolVar(&NoColor, "no-color", false, "Disable ANSI color output")
 
 	RootCmd.AddCommand(newProfileCmd())
 	RootCmd.AddCommand(newQuotaCmd())

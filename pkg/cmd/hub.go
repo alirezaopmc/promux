@@ -19,6 +19,9 @@ import (
 )
 
 func requireAgyTool() error {
+	if err := validateToolName(ToolName); err != nil {
+		return err
+	}
 	if ToolName != "agy" {
 		return fmt.Errorf("hub is only supported for tool 'agy'")
 	}
@@ -179,6 +182,7 @@ func newHubCmd() *cobra.Command {
 		Long: `Manage Antigravity 2.0 Hub SSH GUI OAuth profiles (~/.gemini/jetski-standalone-oauth-token)
 and coordinate graceful Hub language_server restarts while sharing the agy profile vault.`,
 		PersistentPreRunE: func(c *cobra.Command, args []string) error {
+			applyColorFlags()
 			if c.Name() == "_restart-pids" {
 				return nil
 			}

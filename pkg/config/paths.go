@@ -2,6 +2,7 @@ package config
 
 import (
 	"bufio"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -67,22 +68,6 @@ func ToolHome(tool string) string {
 	return filepath.Join(PromuxHome(), "tools", tool)
 }
 
-func AccountsDir(tool string) string {
-	return filepath.Join(ToolHome(tool), "accounts")
-}
-
-func StateFile(tool string) string {
-	return filepath.Join(ToolHome(tool), "state.json")
-}
-
-func LockFile(tool string) string {
-	return filepath.Join(ToolHome(tool), "manager.lock")
-}
-
-func CacheDir(tool string) string {
-	return filepath.Join(ToolHome(tool), "cache")
-}
-
 func LiveTokenFile(geminiHome string) string {
 	if geminiHome == "" {
 		geminiHome = GeminiHome()
@@ -120,11 +105,15 @@ func DetectCodeAssistURL(geminiHome string) string {
 	// Read last 100 lines
 	var lines []string
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		lines = append(lines, scanner.Text())
 		if len(lines) > 100 {
 			lines = lines[1:]
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: failed to scan %s: %v\n", logFile, err)
 	}
 
 	for i := len(lines) - 1; i >= 0; i-- {

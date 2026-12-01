@@ -19,28 +19,39 @@ func New(storage *storage.StorageEngine) *FailoverEngine {
 	return &FailoverEngine{Storage: storage}
 }
 
-func (f *FailoverEngine) GetEligibleStandby(exclude string) ([]*models.AccountMeta, error) {
-	state, err := f.Storage.LoadState()
-	if err != nil {
-		return nil, err
+// SelectStandbyCandidates returns enabled standby accounts in state (excluding exclude),
+// ordered least-recently-used first (nil LastUsedAt first, tie-broken alphabetically by Name).
+func SelectStandbyCandidates(state *models.State, exclude string, now time.Time) []*models.AccountMeta {
+	if state == nil {
+		return nil
 	}
-
-	now := time.Now().UTC()
-	var eligible []*models.AccountMeta
-
+	var candidates []*models.AccountMeta
 	for name, acct := range state.Accounts {
-		if name == exclude {
+		if name == exclude || acct == nil {
 			continue
 		}
 		if acct.State(now) == models.StateStandby {
-			eligible = append(eligible, acct)
+			candidates = append(candidates, acct)
 		}
 	}
+	SortStandbyLRU(candidates)
+	return candidates
+}
 
-	// Sort LRU: least recently used first (nil LastUsedAt first)
-	sort.Slice(eligible, func(i, j int) bool {
-		ti := eligible[i].LastUsedAt
-		tj := eligible[j].LastUsedAt
+// SortStandbyLRU sorts candidates least-recently-used first (nil LastUsedAt first, tie-broken by Name).
+func SortStandbyLRU(candidates []*models.AccountMeta) {
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i] == nil && candidates[j] == nil {
+			return false
+		}
+		if candidates[i] == nil {
+			return false
+		}
+		if candidates[j] == nil {
+			return true
+		}
+		ti := candidates[i].LastUsedAt
+		tj := candidates[j].LastUsedAt
 		if ti == nil && tj != nil {
 			return true
 		}
@@ -48,27 +59,13 @@ func (f *FailoverEngine) GetEligibleStandby(exclude string) ([]*models.AccountMe
 			return false
 		}
 		if ti == nil && tj == nil {
-			return eligible[i].Name < eligible[j].Name
+			return candidates[i].Name < candidates[j].Name
+		}
+		if ti.Equal(*tj) {
+			return candidates[i].Name < candidates[j].Name
 		}
 		return ti.Before(*tj)
 	})
-
-	return eligible, nil
-}
-
-func (f *FailoverEngine) ApplyCooldown(name string, minutes int) (*time.Time, error) {
-	if minutes <= 0 {
-		minutes = config.DefaultCooldownMinutes
-	}
-	until := time.Now().UTC().Add(time.Duration(minutes) * time.Minute)
-
-	err := f.Storage.Transaction(context.Background(), func(state *models.State) error {
-		if acct, ok := state.Accounts[name]; ok {
-			acct.CooldownUntil = &until
-		}
-		return nil
-	})
-	return &until, err
 }
 
 func (f *FailoverEngine) RotateNext(reason string, cooldownMinutes int) (*models.RotationResult, error) {
@@ -80,34 +77,27 @@ func (f *FailoverEngine) RotateNext(reason string, cooldownMinutes int) (*models
 
 	err := f.Storage.TransactionWithContext(context.Background(), func(txCtx context.Context, state *models.State) error {
 		var activeName string
-		if state.Active != nil {
+		var fromPtr *string
+		if state.Active != nil && *state.Active != "" {
 			activeName = *state.Active
-		}
-
-		var cdUntil *time.Time
-		if activeName != "" {
-			until := time.Now().UTC().Add(time.Duration(cooldownMinutes) * time.Minute)
-			cdUntil = &until
-			if acct, ok := state.Accounts[activeName]; ok {
-				acct.CooldownUntil = &until
-			}
+			prev := activeName
+			fromPtr = &prev
 		}
 
 		now := time.Now().UTC()
-		var candidates []*models.AccountMeta
-		for name, acct := range state.Accounts {
-			if name == activeName {
-				continue
-			}
-			if acct.State(now) == models.StateStandby {
-				candidates = append(candidates, acct)
-			}
-		}
-
+		candidates := SelectStandbyCandidates(state, activeName, now)
 		if len(candidates) == 0 {
+			var cdUntil *time.Time
+			if activeName != "" {
+				if acct, ok := state.Accounts[activeName]; ok && acct != nil {
+					until := now.Add(time.Duration(cooldownMinutes) * time.Minute)
+					cdUntil = &until
+					acct.CooldownUntil = &until
+				}
+			}
 			res = &models.RotationResult{
 				Success:       false,
-				FromAccount:   &activeName,
+				FromAccount:   fromPtr,
 				ToAccount:     nil,
 				Reason:        fmt.Sprintf("No eligible standby accounts (%s)", reason),
 				CooldownUntil: cdUntil,
@@ -115,30 +105,23 @@ func (f *FailoverEngine) RotateNext(reason string, cooldownMinutes int) (*models
 			return nil
 		}
 
-		// Sort LRU
-		sort.Slice(candidates, func(i, j int) bool {
-			ti := candidates[i].LastUsedAt
-			tj := candidates[j].LastUsedAt
-			if ti == nil && tj != nil {
-				return true
-			}
-			if ti != nil && tj == nil {
-				return false
-			}
-			if ti == nil && tj == nil {
-				return candidates[i].Name < candidates[j].Name
-			}
-			return ti.Before(*tj)
-		})
-
 		nextTarget := candidates[0].Name
 		if err := f.Storage.SwitchProfileWithContext(txCtx, nextTarget); err != nil {
 			return fmt.Errorf("failed to switch profile to %s: %w", nextTarget, err)
 		}
 
+		var cdUntil *time.Time
+		if activeName != "" {
+			until := now.Add(time.Duration(cooldownMinutes) * time.Minute)
+			cdUntil = &until
+			if acct, ok := state.Accounts[activeName]; ok && acct != nil {
+				acct.CooldownUntil = &until
+			}
+		}
+
 		res = &models.RotationResult{
 			Success:       true,
-			FromAccount:   &activeName,
+			FromAccount:   fromPtr,
 			ToAccount:     &nextTarget,
 			Reason:        reason,
 			CooldownUntil: cdUntil,

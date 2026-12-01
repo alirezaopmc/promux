@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"context"
 	"os"
 	"os/signal"
 	"syscall"
@@ -21,6 +20,9 @@ func newRunCmd() *cobra.Command {
 		Args:               cobra.MinimumNArgs(1),
 		DisableFlagParsing: false,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := requireToolCapability("run"); err != nil {
+				return err
+			}
 			prog := args[0]
 			progArgs := args[1:]
 
@@ -30,7 +32,7 @@ func newRunCmd() *cobra.Command {
 			r := runner.New(fo)
 			r.AutoContinue = !noAutoContinue
 
-			ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			ctx, cancel := signal.NotifyContext(cmdContext(cmd), os.Interrupt, syscall.SIGTERM)
 			defer cancel()
 
 			return r.Exec(ctx, prog, progArgs)

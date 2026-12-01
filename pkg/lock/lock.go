@@ -8,10 +8,12 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/alirezaopmc/promux/internal/fsutil"
 )
 
 var (
-	ErrTimeout      = errors.New("timed out waiting for lock")
+	ErrTimeout       = errors.New("timed out waiting for lock")
 	ErrAlreadyLocked = errors.New("lock already held")
 	ErrNotLocked     = errors.New("lock not held")
 
@@ -52,6 +54,18 @@ func New(path string) *FileLock {
 
 // Lock acquires the lock, blocking until acquired or timeout.
 func (fl *FileLock) Lock(timeout time.Duration) error {
+	return fl.LockContext(context.Background(), timeout)
+}
+
+// LockContext acquires the lock, blocking until acquired, timeout, or ctx cancellation.
+func (fl *FileLock) LockContext(ctx context.Context, timeout time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	fl.mu.Lock()
 	defer fl.mu.Unlock()
 
@@ -62,7 +76,7 @@ func (fl *FileLock) Lock(timeout time.Duration) error {
 	start := time.Now()
 	pollInterval := 10 * time.Millisecond
 
-	// Acquire in-process mutex first
+	// Acquire in-process mutex first.
 	for {
 		if fl.procMu.TryLock() {
 			fl.procLocked = true
@@ -71,10 +85,16 @@ func (fl *FileLock) Lock(timeout time.Duration) error {
 		if timeout > 0 && time.Since(start) >= timeout {
 			return fmt.Errorf("%w after %v waiting for process lock on %s", ErrTimeout, timeout, fl.path)
 		}
-		time.Sleep(pollInterval)
+		timer := time.NewTimer(pollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 
-	if err := os.MkdirAll(filepath.Dir(fl.path), 0755); err != nil {
+	if err := fsutil.EnsurePrivateDir(filepath.Dir(fl.path)); err != nil {
 		fl.procMu.Unlock()
 		fl.procLocked = false
 		return fmt.Errorf("failed to create lock directory: %w", err)
@@ -108,7 +128,16 @@ func (fl *FileLock) Lock(timeout time.Duration) error {
 			return fmt.Errorf("%w after %v on %s", ErrTimeout, timeout, fl.path)
 		}
 
-		time.Sleep(pollInterval)
+		timer := time.NewTimer(pollInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			_ = f.Close()
+			fl.procMu.Unlock()
+			fl.procLocked = false
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 }
 
@@ -126,7 +155,7 @@ func (fl *FileLock) TryLock() (bool, error) {
 	}
 	fl.procLocked = true
 
-	if err := os.MkdirAll(filepath.Dir(fl.path), 0755); err != nil {
+	if err := fsutil.EnsurePrivateDir(filepath.Dir(fl.path)); err != nil {
 		fl.procMu.Unlock()
 		fl.procLocked = false
 		return false, fmt.Errorf("failed to create lock directory: %w", err)
@@ -187,7 +216,7 @@ func (fl *FileLock) Unlock() error {
 // WithLock is a helper that runs fn within an acquired lock.
 func WithLock(ctx context.Context, path string, timeout time.Duration, fn func() error) error {
 	fl := New(path)
-	if err := fl.Lock(timeout); err != nil {
+	if err := fl.LockContext(ctx, timeout); err != nil {
 		return err
 	}
 	defer func() {

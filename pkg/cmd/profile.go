@@ -1,7 +1,6 @@
 package cmd
 
 import (
-	"encoding/json"
 	"fmt"
 	"sort"
 	"time"
@@ -9,6 +8,7 @@ import (
 	"github.com/fatih/color"
 	"github.com/spf13/cobra"
 
+	"github.com/alirezaopmc/promux/pkg/config"
 	"github.com/alirezaopmc/promux/pkg/failover"
 	"github.com/alirezaopmc/promux/pkg/hub"
 	"github.com/alirezaopmc/promux/pkg/models"
@@ -36,6 +36,9 @@ func newListCmd() *cobra.Command {
 		Use:   "list",
 		Short: "List all saved profiles",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := requireToolCapability("vault"); err != nil {
+				return err
+			}
 			store := GetStorage()
 			state, err := store.LoadState()
 			if err != nil {
@@ -44,9 +47,7 @@ func newListCmd() *cobra.Command {
 
 			out := cmd.OutOrStdout()
 			if JSONOut {
-				enc := json.NewEncoder(out)
-				enc.SetIndent("", "  ")
-				return enc.Encode(state)
+				return writeJSON(out, state)
 			}
 
 			if len(state.Accounts) == 0 {
@@ -55,8 +56,14 @@ func newListCmd() *cobra.Command {
 			}
 
 			accountNames := make([]string, 0, len(state.Accounts))
-			for name := range state.Accounts {
-				accountNames = append(accountNames, name)
+			for name, acct := range state.Accounts {
+				if acct != nil {
+					accountNames = append(accountNames, name)
+				}
+			}
+			if len(accountNames) == 0 {
+				fmt.Fprintln(out, "No profiles saved. Use 'promux save <name>' to save current session.")
+				return nil
 			}
 			sort.Strings(accountNames)
 
@@ -74,6 +81,9 @@ func newListCmd() *cobra.Command {
 
 			for _, name := range accountNames {
 				acct := state.Accounts[name]
+				if acct == nil {
+					continue
+				}
 				prefix := " "
 				st := acct.State(now)
 				if name == activeName {
@@ -125,6 +135,9 @@ func newSaveCmd() *cobra.Command {
 		Short: "Save current active credentials as a named profile",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := requireToolCapability("vault"); err != nil {
+				return err
+			}
 			name := args[0]
 			store := GetStorage()
 
@@ -143,7 +156,7 @@ func newSaveCmd() *cobra.Command {
 
 			out := cmd.OutOrStdout()
 			if JSONOut {
-				return json.NewEncoder(out).Encode(acct)
+				return writeJSON(out, acct)
 			}
 
 			fmt.Fprintf(out, "✓ Saved profile '%s' successfully\n", name)
@@ -175,29 +188,17 @@ func newSwitchCmd() *cobra.Command {
 					return err
 				}
 			}
-
-			store := GetStorage()
-			var preRefreshed bool
-			if useHub {
-				var err error
-				_, preRefreshed, err = hub.EnsureVaultTokenFresh(store, name)
-				if err != nil {
-					return err
-				}
-			}
-
-			if err := store.SwitchProfile(name); err != nil {
+			if err := requireToolCapability("vault"); err != nil {
 				return err
 			}
 
+			store := GetStorage()
 			out := cmd.OutOrStdout()
+
 			if useHub {
-				hubRes, err := hub.Switch(cmdContext(cmd), store, name, hub.RestartOptions{NoRestart: noRestart})
+				hubRes, err := hub.SwitchBoth(cmdContext(cmd), store, name, hub.RestartOptions{NoRestart: noRestart})
 				if err != nil {
 					return err
-				}
-				if preRefreshed {
-					hubRes.Refreshed = true
 				}
 
 				if JSONOut {
@@ -222,8 +223,12 @@ func newSwitchCmd() *cobra.Command {
 				return nil
 			}
 
+			if err := store.SwitchProfile(name); err != nil {
+				return err
+			}
+
 			if JSONOut {
-				return json.NewEncoder(out).Encode(map[string]any{"status": "switched", "active": name})
+				return writeJSON(out, map[string]any{"status": "switched", "active": name})
 			}
 
 			fmt.Fprintf(out, "✓ Switched active profile to '%s'\n", name)
@@ -253,18 +258,25 @@ func newNextCmd() *cobra.Command {
 					return err
 				}
 			}
-
-			store := GetStorage()
-			fo := failover.New(store)
-
-			res, err := fo.RotateNext(reason, cooldown)
-			if err != nil {
+			if err := requireToolCapability("vault"); err != nil {
 				return err
 			}
 
-			var hubRes *hub.SwitchResult
-			if useHub && res.Success && res.ToAccount != nil {
-				hubRes, err = hub.Switch(cmdContext(cmd), store, *res.ToAccount, hub.RestartOptions{NoRestart: noRestart})
+			store := GetStorage()
+
+			var res *models.RotationResult
+			var bothRes *hub.RotateBothResult
+			if useHub {
+				var err error
+				bothRes, err = hub.RotateBoth(cmdContext(cmd), store, reason, cooldown, hub.RestartOptions{NoRestart: noRestart})
+				if err != nil {
+					return err
+				}
+				res = bothRes.RotationResult
+			} else {
+				fo := failover.New(store)
+				var err error
+				res, err = fo.RotateNext(reason, cooldown)
 				if err != nil {
 					return err
 				}
@@ -273,22 +285,15 @@ func newNextCmd() *cobra.Command {
 			out := cmd.OutOrStdout()
 			if JSONOut {
 				if useHub {
-					payload := struct {
-						*models.RotationResult
-						Hub *hub.SwitchResult `json:"hub,omitempty"`
-					}{
-						RotationResult: res,
-						Hub:            hubRes,
-					}
-					if err := writeJSON(out, payload); err != nil {
+					if err := writeJSON(out, bothRes); err != nil {
 						return err
 					}
-					if hubRes != nil {
-						printHubRestartSummary(out, cmd.ErrOrStderr(), hubRes.Restart, noRestart)
+					if bothRes.Hub != nil {
+						printHubRestartSummary(out, cmd.ErrOrStderr(), bothRes.Hub.Restart, noRestart)
 					}
 					return nil
 				}
-				return json.NewEncoder(out).Encode(res)
+				return writeJSON(out, res)
 			}
 
 			if !res.Success {
@@ -304,9 +309,14 @@ func newNextCmd() *cobra.Command {
 			if res.ToAccount != nil {
 				to = *res.ToAccount
 			}
+			appliedCooldown := cooldown
+			if appliedCooldown <= 0 {
+				appliedCooldown = config.DefaultCooldownMinutes
+			}
 
-			fmt.Fprintf(out, "✓ Rotated profile: %s -> %s (cooldown: %dm)\n", from, to, cooldown)
-			if useHub && hubRes != nil {
+			fmt.Fprintf(out, "✓ Rotated profile: %s -> %s (cooldown: %dm)\n", from, to, appliedCooldown)
+			if useHub && bothRes.Hub != nil {
+				hubRes := bothRes.Hub
 				fmt.Fprintf(out, "✓ Synced Hub profile to '%s'\n", hubRes.Profile)
 				if hubRes.Refreshed {
 					fmt.Fprintln(out, "  • Refreshed expired OAuth token before switching")
@@ -318,7 +328,7 @@ func newNextCmd() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&reason, "reason", "manual rotation", "Reason for failover rotation")
-	cmd.Flags().IntVar(&cooldown, "cooldown", 60, "Cooldown minutes for rotated account")
+	cmd.Flags().IntVar(&cooldown, "cooldown", config.DefaultCooldownMinutes, "Cooldown minutes for rotated account")
 	cmd.Flags().BoolVar(&useHub, "hub", false, "Also switch the Antigravity Hub SSH GUI profile")
 	cmd.Flags().BoolVar(&noRestart, "no-restart", false, "Skip restarting running Hub language_server daemons when --hub is set")
 
@@ -330,6 +340,9 @@ func newWhoamiCmd() *cobra.Command {
 		Use:   "whoami",
 		Short: "Display active profile information",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := requireToolCapability("vault"); err != nil {
+				return err
+			}
 			store := GetStorage()
 			acct, err := store.GetActiveProfile()
 			if err != nil {
@@ -339,14 +352,14 @@ func newWhoamiCmd() *cobra.Command {
 			out := cmd.OutOrStdout()
 			if acct == nil {
 				if JSONOut {
-					return json.NewEncoder(out).Encode(map[string]any{"active": nil})
+					return writeJSON(out, map[string]any{"active": nil})
 				}
 				fmt.Fprintln(out, "No active profile set.")
 				return nil
 			}
 
 			if JSONOut {
-				return json.NewEncoder(out).Encode(acct)
+				return writeJSON(out, acct)
 			}
 
 			email := "-"
@@ -368,6 +381,9 @@ func newRemoveCmd() *cobra.Command {
 		Short: "Delete a saved profile from the vault",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := requireToolCapability("vault"); err != nil {
+				return err
+			}
 			name := args[0]
 			store := GetStorage()
 
@@ -377,7 +393,7 @@ func newRemoveCmd() *cobra.Command {
 
 			out := cmd.OutOrStdout()
 			if JSONOut {
-				return json.NewEncoder(out).Encode(map[string]any{"status": "removed", "account": name})
+				return writeJSON(out, map[string]any{"status": "removed", "account": name})
 			}
 
 			fmt.Fprintf(out, "✓ Removed profile '%s'\n", name)

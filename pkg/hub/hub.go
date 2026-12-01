@@ -5,13 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
-	"sort"
-	"strings"
 	"time"
 
+	"github.com/alirezaopmc/promux/internal/fsutil"
 	"github.com/alirezaopmc/promux/pkg/auth"
 	"github.com/alirezaopmc/promux/pkg/config"
+	"github.com/alirezaopmc/promux/pkg/failover"
 	"github.com/alirezaopmc/promux/pkg/lock"
 	"github.com/alirezaopmc/promux/pkg/models"
 	"github.com/alirezaopmc/promux/pkg/storage"
@@ -37,6 +36,12 @@ type RotateResult struct {
 	Restart       *RestartResult `json:"restart,omitempty"`
 }
 
+// RotateBothResult reports the outcome of rotating both the CLI active and Hub active profiles.
+type RotateBothResult struct {
+	*models.RotationResult
+	Hub *SwitchResult `json:"hub,omitempty"`
+}
+
 // StatusResult reports the current Hub active profile, live token sync status, and running daemons.
 type StatusResult struct {
 	HubActive    *string           `json:"hub_active"`
@@ -47,24 +52,29 @@ type StatusResult struct {
 	HubTokenPath string            `json:"hub_token_path"`
 }
 
-func validateProfileName(name string) error {
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
-		return fmt.Errorf("invalid profile name %q", name)
-	}
-	return nil
-}
-
 // EnsureVaultTokenFresh checks the vaulted OAuth token for name and refreshes it if expired
 // or missing an access token. Callers must NOT hold store.LockFile when calling this helper.
 func EnsureVaultTokenFresh(store *storage.StorageEngine, name string) (string, bool, error) {
+	return EnsureVaultTokenFreshWithContext(context.Background(), store, name)
+}
+
+// EnsureVaultTokenFreshWithContext checks the vaulted OAuth token for name and refreshes it
+// if expired or missing an access token, honoring ctx. Callers must NOT hold store.LockFile.
+func EnsureVaultTokenFreshWithContext(ctx context.Context, store *storage.StorageEngine, name string) (string, bool, error) {
 	if store == nil {
 		return "", false, errors.New("storage engine is required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", false, err
 	}
 	if _, err := store.GetProfile(name); err != nil {
 		return "", false, err
 	}
 
-	vaultToken := filepath.Join(store.AccountsDir, name, "antigravity-oauth-token")
+	vaultToken := store.TokenPath(name)
 	tokenData, err := auth.ReadTokenData(vaultToken)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -77,31 +87,23 @@ func EnsureVaultTokenFresh(store *storage.StorageEngine, name string) (string, b
 		return vaultToken, false, nil
 	}
 
-	refreshed, err := auth.RefreshAccountToken(store, name, true)
+	refreshed, err := auth.RefreshAccountTokenWithContext(ctx, store, name, false)
 	if err != nil {
 		return "", false, fmt.Errorf("failed to refresh token for %s: %w", name, err)
 	}
 	return vaultToken, refreshed, nil
 }
 
-func sortStandbyLRU(candidates []*models.AccountMeta) {
-	sort.Slice(candidates, func(i, j int) bool {
-		ti := candidates[i].LastUsedAt
-		tj := candidates[j].LastUsedAt
-		if ti == nil && tj != nil {
-			return true
+func rollbackLiveToken(liveTokenPath string, prevLiveBytes []byte, hadPrevLive bool) {
+	if hadPrevLive {
+		if err := fsutil.WriteBytesAtomic(liveTokenPath, prevLiveBytes, fsutil.PrivateFilePerm); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: failed to rollback live token %s: %v\n", liveTokenPath, err)
 		}
-		if ti != nil && tj == nil {
-			return false
-		}
-		if ti == nil && tj == nil {
-			return candidates[i].Name < candidates[j].Name
-		}
-		if ti.Equal(*tj) {
-			return candidates[i].Name < candidates[j].Name
-		}
-		return ti.Before(*tj)
-	})
+		return
+	}
+	if err := os.Remove(liveTokenPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(os.Stderr, "warning: failed to remove staged live token %s during rollback: %v\n", liveTokenPath, err)
+	}
 }
 
 func maybeRestartDaemons(ctx context.Context, opts RestartOptions) (*RestartResult, error) {
@@ -112,14 +114,17 @@ func maybeRestartDaemons(ctx context.Context, opts RestartOptions) (*RestartResu
 }
 
 func applyHubSwitch(state *models.State, name, vaultToken, hubTokenPath string, now time.Time) (string, error) {
-	if _, ok := state.Accounts[name]; !ok {
+	if state == nil || state.Accounts == nil {
+		return "", fmt.Errorf("%w: %s", storage.ErrAccountNotFound, name)
+	}
+	acct, ok := state.Accounts[name]
+	if !ok || acct == nil {
 		return "", fmt.Errorf("%w: %s", storage.ErrAccountNotFound, name)
 	}
 	wid, err := auth.SyncVaultToHubToken(vaultToken, hubTokenPath)
 	if err != nil {
 		return "", err
 	}
-	acct := state.Accounts[name]
 	acct.LastUsedAt = &now
 	target := name
 	state.HubActive = &target
@@ -130,6 +135,17 @@ func applyHubSwitch(state *models.State, name, vaultToken, hubTokenPath string, 
 // atomically syncing the Hub live token while preserving writer_id, and restarting Hub
 // language_server daemons unless opts.NoRestart is true.
 func Switch(ctx context.Context, store *storage.StorageEngine, name string, opts RestartOptions) (*SwitchResult, error) {
+	return switchProfile(ctx, store, name, false, opts)
+}
+
+// SwitchBoth atomically switches both the CLI active profile and the Hub active profile to name
+// in a single vault transaction and single token freshness check, restoring the CLI live token
+// if the Hub token sync fails.
+func SwitchBoth(ctx context.Context, store *storage.StorageEngine, name string, opts RestartOptions) (*SwitchResult, error) {
+	return switchProfile(ctx, store, name, true, opts)
+}
+
+func switchProfile(ctx context.Context, store *storage.StorageEngine, name string, alsoCLI bool, opts RestartOptions) (*SwitchResult, error) {
 	if store == nil {
 		return nil, errors.New("storage engine is required")
 	}
@@ -140,8 +156,8 @@ func Switch(ctx context.Context, store *storage.StorageEngine, name string, opts
 		return nil, err
 	}
 
-	// Validate and refresh before acquiring manager.lock or touching Hub live token/state.
-	vaultToken, refreshed, err := EnsureVaultTokenFresh(store, name)
+	// Validate and refresh before acquiring manager.lock or touching live tokens/state.
+	vaultToken, refreshed, err := EnsureVaultTokenFreshWithContext(ctx, store, name)
 	if err != nil {
 		return nil, err
 	}
@@ -149,9 +165,27 @@ func Switch(ctx context.Context, store *storage.StorageEngine, name string, opts
 	hubTokenPath := config.HubLiveTokenFile("")
 	var writerID string
 
-	err = store.Transaction(ctx, func(state *models.State) error {
+	err = store.TransactionWithContext(ctx, func(txCtx context.Context, state *models.State) error {
+		var prevLiveBytes []byte
+		var hadPrevLive bool
+		if alsoCLI {
+			if b, readErr := os.ReadFile(store.LiveToken); readErr == nil {
+				prevLiveBytes = b
+				hadPrevLive = true
+			} else if !errors.Is(readErr, os.ErrNotExist) {
+				return fmt.Errorf("failed to read existing live token: %w", readErr)
+			}
+
+			if err := store.SwitchProfileWithContext(txCtx, name); err != nil {
+				return err
+			}
+		}
+
 		wid, txErr := applyHubSwitch(state, name, vaultToken, hubTokenPath, time.Now().UTC())
 		if txErr != nil {
+			if alsoCLI {
+				rollbackLiveToken(store.LiveToken, prevLiveBytes, hadPrevLive)
+			}
 			return txErr
 		}
 		writerID = wid
@@ -196,6 +230,7 @@ func RotateNext(ctx context.Context, store *storage.StorageEngine, reason string
 
 	var fromName string
 	var target string
+	var noStandbyCooldown *time.Time
 
 	if err := lock.WithLock(ctx, store.LockFile, config.DefaultLockTimeout, func() error {
 		state, err := store.LoadState()
@@ -207,20 +242,20 @@ func RotateNext(ctx context.Context, store *storage.StorageEngine, reason string
 		}
 
 		now := time.Now().UTC()
-		var candidates []*models.AccountMeta
-		for name, acct := range state.Accounts {
-			if name == fromName {
-				continue
-			}
-			if acct.State(now) == models.StateStandby {
-				candidates = append(candidates, acct)
-			}
-		}
+		candidates := failover.SelectStandbyCandidates(state, fromName, now)
 		if len(candidates) == 0 {
+			if fromName != "" {
+				if acct, ok := state.Accounts[fromName]; ok && acct != nil {
+					until := now.Add(time.Duration(cooldownMinutes) * time.Minute)
+					noStandbyCooldown = &until
+					acct.CooldownUntil = &until
+					if err := fsutil.WriteJSONAtomic(store.StateFile, state); err != nil {
+						return err
+					}
+				}
+			}
 			return nil
 		}
-
-		sortStandbyLRU(candidates)
 		target = candidates[0].Name
 		return nil
 	}); err != nil {
@@ -238,15 +273,16 @@ func RotateNext(ctx context.Context, store *storage.StorageEngine, reason string
 			noCandidateReason = fmt.Sprintf("No eligible standby accounts (%s)", reason)
 		}
 		return &RotateResult{
-			Success:     false,
-			FromAccount: fromPtr,
-			ToAccount:   nil,
-			Reason:      noCandidateReason,
+			Success:       false,
+			FromAccount:   fromPtr,
+			ToAccount:     nil,
+			Reason:        noCandidateReason,
+			CooldownUntil: noStandbyCooldown,
 		}, nil
 	}
 
 	// Ensure candidate token freshness outside manager.lock before mutating state or Hub token.
-	vaultToken, refreshed, err := EnsureVaultTokenFresh(store, target)
+	vaultToken, refreshed, err := EnsureVaultTokenFreshWithContext(ctx, store, target)
 	if err != nil {
 		return nil, err
 	}
@@ -257,7 +293,7 @@ func RotateNext(ctx context.Context, store *storage.StorageEngine, reason string
 
 	err = store.Transaction(ctx, func(state *models.State) error {
 		acct, ok := state.Accounts[target]
-		if !ok {
+		if !ok || acct == nil {
 			return fmt.Errorf("%w: %s", storage.ErrAccountNotFound, target)
 		}
 		now := time.Now().UTC()
@@ -278,7 +314,7 @@ func RotateNext(ctx context.Context, store *storage.StorageEngine, reason string
 			fromPtr = &prevActive
 			until := now.Add(time.Duration(cooldownMinutes) * time.Minute)
 			cdUntil = &until
-			if prevAcct, ok := state.Accounts[prevActive]; ok {
+			if prevAcct, ok := state.Accounts[prevActive]; ok && prevAcct != nil {
 				prevAcct.CooldownUntil = &until
 			}
 		}
@@ -306,6 +342,170 @@ func RotateNext(ctx context.Context, store *storage.StorageEngine, reason string
 	return res, nil
 }
 
+// RotateBoth atomically rotates both the CLI active profile and the Hub active profile
+// to the least-recently-used standby account, pre-flight refreshing the candidate token
+// outside the vault lock, rolling back the CLI live token if the Hub switch fails,
+// placing the previous active profile (falling back to HubActive on Hub-only vaults) on
+// cooldown, and restarting Hub language_server daemons unless opts.NoRestart is true.
+func RotateBoth(ctx context.Context, store *storage.StorageEngine, reason string, cooldownMinutes int, opts RestartOptions) (*RotateBothResult, error) {
+	if store == nil {
+		return nil, errors.New("storage engine is required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if cooldownMinutes <= 0 {
+		cooldownMinutes = config.DefaultCooldownMinutes
+	}
+
+	var fromName string
+	var target string
+	var noStandbyCooldown *time.Time
+
+	if err := lock.WithLock(ctx, store.LockFile, config.DefaultLockTimeout, func() error {
+		state, err := store.LoadState()
+		if err != nil {
+			return err
+		}
+		if state.Active != nil && *state.Active != "" {
+			fromName = *state.Active
+		} else if state.HubActive != nil && *state.HubActive != "" {
+			fromName = *state.HubActive
+		}
+
+		now := time.Now().UTC()
+		candidates := failover.SelectStandbyCandidates(state, fromName, now)
+		if len(candidates) == 0 {
+			if fromName != "" {
+				if acct, ok := state.Accounts[fromName]; ok && acct != nil {
+					until := now.Add(time.Duration(cooldownMinutes) * time.Minute)
+					noStandbyCooldown = &until
+					acct.CooldownUntil = &until
+					if err := fsutil.WriteJSONAtomic(store.StateFile, state); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
+		target = candidates[0].Name
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	if target == "" {
+		var fromPtr *string
+		if fromName != "" {
+			prev := fromName
+			fromPtr = &prev
+		}
+		noCandidateReason := "No eligible standby accounts"
+		if reason != "" {
+			noCandidateReason = fmt.Sprintf("No eligible standby accounts (%s)", reason)
+		}
+		return &RotateBothResult{
+			RotationResult: &models.RotationResult{
+				Success:       false,
+				FromAccount:   fromPtr,
+				ToAccount:     nil,
+				Reason:        noCandidateReason,
+				CooldownUntil: noStandbyCooldown,
+			},
+		}, nil
+	}
+
+	// Pre-flight validate and refresh candidate outside manager.lock.
+	vaultToken, refreshed, err := EnsureVaultTokenFreshWithContext(ctx, store, target)
+	if err != nil {
+		return nil, err
+	}
+
+	hubTokenPath := config.HubLiveTokenFile("")
+	var writerID string
+	var fromPtr *string
+	var cdUntil *time.Time
+
+	err = store.TransactionWithContext(ctx, func(txCtx context.Context, state *models.State) error {
+		acct, ok := state.Accounts[target]
+		if !ok || acct == nil {
+			return fmt.Errorf("%w: %s", storage.ErrAccountNotFound, target)
+		}
+		now := time.Now().UTC()
+		if st := acct.State(now); st != models.StateStandby {
+			return fmt.Errorf("candidate profile %s is no longer standby (%s)", target, st)
+		}
+
+		var prevLiveBytes []byte
+		var hadPrevLive bool
+		if b, readErr := os.ReadFile(store.LiveToken); readErr == nil {
+			prevLiveBytes = b
+			hadPrevLive = true
+		} else if !errors.Is(readErr, os.ErrNotExist) {
+			return fmt.Errorf("failed to read existing live token: %w", readErr)
+		}
+
+		var prevActive string
+		if state.Active != nil && *state.Active != "" {
+			prevActive = *state.Active
+		} else if state.HubActive != nil && *state.HubActive != "" {
+			prevActive = *state.HubActive
+		}
+
+		if err := store.SwitchProfileWithContext(txCtx, target); err != nil {
+			return err
+		}
+
+		wid, txErr := applyHubSwitch(state, target, vaultToken, hubTokenPath, now)
+		if txErr != nil {
+			rollbackLiveToken(store.LiveToken, prevLiveBytes, hadPrevLive)
+			return txErr
+		}
+		writerID = wid
+
+		if prevActive != "" && prevActive != target {
+			prevCopy := prevActive
+			fromPtr = &prevCopy
+			until := now.Add(time.Duration(cooldownMinutes) * time.Minute)
+			cdUntil = &until
+			if prevAcct, ok := state.Accounts[prevActive]; ok && prevAcct != nil {
+				prevAcct.CooldownUntil = &until
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	toCopy := target
+	res := &RotateBothResult{
+		RotationResult: &models.RotationResult{
+			Success:       true,
+			FromAccount:   fromPtr,
+			ToAccount:     &toCopy,
+			Reason:        reason,
+			CooldownUntil: cdUntil,
+		},
+		Hub: &SwitchResult{
+			Profile:      target,
+			HubTokenPath: hubTokenPath,
+			WriterID:     writerID,
+			Refreshed:    refreshed,
+		},
+	}
+
+	restartRes, restartErr := maybeRestartDaemons(ctx, opts)
+	res.Hub.Restart = restartRes
+	if restartErr != nil {
+		return res, fmt.Errorf("rotated profile to %s, but failed to restart hub daemon: %w", target, restartErr)
+	}
+	return res, nil
+}
+
 // Save imports the current Hub live OAuth token into the vault under name (stripping writer_id,
 // inferring email from id_token_email when email is nil/empty) and marks name as HubActive
 // without altering the CLI active profile.
@@ -313,7 +513,7 @@ func Save(store *storage.StorageEngine, name string, email, projectID *string, p
 	if store == nil {
 		return nil, errors.New("storage engine is required")
 	}
-	if err := validateProfileName(name); err != nil {
+	if err := storage.ValidateProfileName(name); err != nil {
 		return nil, err
 	}
 

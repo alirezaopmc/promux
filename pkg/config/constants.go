@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"regexp"
 	"strconv"
@@ -8,31 +9,38 @@ import (
 )
 
 const (
-	DefaultPollSeconds                      = 1.0
-	DefaultCooldownMinutes                  = 60
-	DefaultLockTimeout                      = 10 * time.Second
-	DefaultHTTPTimeout                      = 5 * time.Second
-	DefaultTokenExpiryBufferSeconds         = 60
-	DefaultProactiveRefreshIntervalSeconds  = 900
-	DefaultQuotaCacheTTLSeconds             = 300
-	UserAgent                               = "antigravity"
+	DefaultPollInterval             = 1 * time.Second
+	DefaultPrimeInterval            = 60 * time.Second
+	DefaultProactiveRefreshInterval = 15 * time.Minute
+
+	DefaultCooldownMinutes          = 60
+	DefaultLockTimeout              = 10 * time.Second
+	DefaultHTTPTimeout              = 5 * time.Second
+	DefaultTokenExpiryBufferSeconds = 60
+	DefaultQuotaCacheTTLSeconds     = 300
+	UserAgent                       = "antigravity"
 
 	CodeAssistBaseURL         = "https://cloudcode-pa.googleapis.com"
 	FallbackCodeAssistBaseURL = "https://daily-cloudcode-pa.googleapis.com"
 	LoadEndpoint              = "/v1internal:loadCodeAssist"
 	QuotaEndpoint             = "/v1internal:retrieveUserQuotaSummary"
 	UserQuotaEndpoint         = "/v1internal:retrieveUserQuota"
-	UserInfoURL               = "https://www.googleapis.com/oauth2/v3/userinfo"
-
-	DefaultOAuthClientID     = "REDACTED_OAUTH_CLIENT_ID"
-	DefaultOAuthClientSecret = "REDACTED_OAUTH_CLIENT_SECRET"
 )
 
 var (
-	IndividualQuotaRegex = regexp.MustCompile(`(?i)Individual quota reached`)
+	// DefaultOAuthClientID and DefaultOAuthClientSecret can be injected at build time
+	// via -ldflags "-X github.com/alirezaopmc/promux/pkg/config.DefaultOAuthClientID=...".
+	DefaultOAuthClientID     = ""
+	DefaultOAuthClientSecret = ""
+
+	// ErrOAuthCredentialsUnset is returned when native OAuth token refresh is invoked
+	// without configured OAuth client credentials.
+	ErrOAuthCredentialsUnset = errors.New("OAuth client credentials not configured; set PROMUX_OAUTH_CLIENT_ID and PROMUX_OAUTH_CLIENT_SECRET (or build with -ldflags)")
+
+	IndividualQuotaRegex   = regexp.MustCompile(`(?i)Individual quota reached`)
 	ResourceExhaustedRegex = regexp.MustCompile(`(?i)RESOURCE_EXHAUSTED\s*\(\s*code\s*429\s*\)|RESOURCE_EXHAUSTED`)
-	WeeklyQuotaRegex = regexp.MustCompile(`(?i)weekly quota reached`)
-	ResetHintRegex = regexp.MustCompile(`(?i)Resets in\s+(?P<reset>~?[^.)\n]+)`)
+	WeeklyQuotaRegex       = regexp.MustCompile(`(?i)weekly quota reached`)
+	ResetHintRegex         = regexp.MustCompile(`(?i)Resets in\s+(?P<reset>~?[^.)\n]+)`)
 )
 
 func OAuthTokenURL() string {
@@ -54,6 +62,17 @@ func OAuthClientSecret() string {
 		return s
 	}
 	return DefaultOAuthClientSecret
+}
+
+// OAuthClientCredentials returns the configured OAuth client ID and secret, or
+// ErrOAuthCredentialsUnset if either value is empty.
+func OAuthClientCredentials() (string, string, error) {
+	id := OAuthClientID()
+	secret := OAuthClientSecret()
+	if id == "" || secret == "" {
+		return "", "", ErrOAuthCredentialsUnset
+	}
+	return id, secret, nil
 }
 
 func GetHTTPTimeout() time.Duration {

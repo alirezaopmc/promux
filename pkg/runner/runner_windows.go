@@ -7,7 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"time"
+	"sync"
 
 	"github.com/alirezaopmc/promux/pkg/watcher"
 )
@@ -19,10 +19,10 @@ func (r *Runner) Exec(ctx context.Context, name string, args []string) error {
 	if err != nil {
 		return err
 	}
-	defer stdinPipe.Close()
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = stdinPipe.Close()
 		return err
 	}
 
@@ -32,25 +32,31 @@ func (r *Runner) Exec(ctx context.Context, name string, args []string) error {
 		return err
 	}
 
+	sw := newSafeWriter(stdinPipe)
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	var cleanupOnce sync.Once
+	cleanup := func() {
+		close(done)
+		sw.Close()
+		wg.Wait()
+	}
+
+	defer cleanupOnce.Do(cleanup)
+
 	go func() {
-		_, _ = io.Copy(stdinPipe, os.Stdin)
+		if _, err := io.Copy(sw, os.Stdin); err == nil && r.shouldCloseStdinOnEOF() {
+			_ = sw.CloseCloser()
+		}
 	}()
 
-	scanner := NewOutputScanner(func(match watcher.LogMatch) {
-		if r.Failover != nil {
-			mins := watcher.ParseResetMinutes(match.ResetHint)
-			res, err := r.Failover.RotateNext("runner: "+match.Pattern, mins)
-			if err == nil && res.Success && r.AutoContinue {
-				go func() {
-					time.Sleep(r.Delay)
-					_, _ = stdinPipe.Write([]byte("continue\r\n"))
-				}()
-			}
-		}
+	scanner := NewOutputScannerWithDebounce(r.Debounce, func(match watcher.LogMatch) {
+		r.handleQuotaMatch(done, &wg, sw, match)
 	})
 
 	multiWriter := io.MultiWriter(os.Stdout, scanner)
 	_, _ = io.Copy(multiWriter, stdoutPipe)
 
+	cleanupOnce.Do(cleanup)
 	return cmd.Wait()
 }
