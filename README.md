@@ -8,6 +8,8 @@ Standalone Go CLI profile multiplexer, quota inspector, and autonomous failover 
 
 Compiles to a single static binary (~9.2 MiB, zero external runtime dependencies) that manages multiple OAuth accounts under OS-level advisory file locks (`flock` / `LockFileEx`) while leaving upstream session histories and workspaces untouched.
 
+![Promux quota inspection and profile switching](docs/assets/promux-demo.jpg)
+
 ## Features
 
 - **Profile Vault (`save`, `list`, `switch`, `next`, `whoami`, `remove`)**: Atomic credential hot-swapping with `0600` file / `0700` directory permissions and LRU cooldown rotation.
