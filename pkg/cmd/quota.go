@@ -32,13 +32,12 @@ type ModelQuotaRecord struct {
 }
 
 type AccountQuotaRecord struct {
-	Account    string            `json:"account"`
-	Active     bool              `json:"active"`
-	ProjectID  string            `json:"project_id,omitempty"`
-	Cached     bool              `json:"cached"`
-	Gemini     *ModelQuotaRecord `json:"gemini,omitempty"`
-	ThirdParty *ModelQuotaRecord `json:"third_party,omitempty"`
-	Error      string            `json:"error,omitempty"`
+	Account   string            `json:"account"`
+	Active    bool              `json:"active"`
+	ProjectID string            `json:"project_id,omitempty"`
+	Cached    bool              `json:"cached"`
+	Gemini    *ModelQuotaRecord `json:"gemini,omitempty"`
+	Error     string            `json:"error,omitempty"`
 }
 
 func newQuotaCmd() *cobra.Command {
@@ -310,14 +309,6 @@ func listAllQuotas(out io.Writer, store *storage.StorageEngine, cache *quota.Quo
 					ResetWeekly:         res.qs.GeminiWeeklyReset,
 					ResetWeeklyRelative: formatResetRelative(res.qs.GeminiWeeklyReset, now),
 				}
-				rec.ThirdParty = &ModelQuotaRecord{
-					Remaining5h:         res.qs.ThirdParty5hRemaining,
-					Reset5h:             res.qs.ThirdParty5hReset,
-					Reset5hRelative:     formatResetRelative(res.qs.ThirdParty5hReset, now),
-					RemainingWeekly:     res.qs.ThirdPartyWeeklyRemaining,
-					ResetWeekly:         res.qs.ThirdPartyWeeklyReset,
-					ResetWeeklyRelative: formatResetRelative(res.qs.ThirdPartyWeeklyReset, now),
-				}
 			}
 			records[i] = rec
 		}
@@ -326,7 +317,7 @@ func listAllQuotas(out io.Writer, store *storage.StorageEngine, cache *quota.Quo
 		return enc.Encode(records)
 	}
 
-	tbl := terminal.NewTable("  PROFILE", "GEMINI (5H)", "GEMINI (WK)", "CLAUDE (5H)", "CLAUDE (WK)")
+	tbl := terminal.NewTable("  PROFILE", "GEMINI (5H)", "GEMINI (WK)")
 
 	for _, res := range results {
 		prefix := " "
@@ -338,16 +329,14 @@ func listAllQuotas(out io.Writer, store *storage.StorageEngine, cache *quota.Quo
 
 		if res.err != nil {
 			errStr := color.RedString("[ERROR]")
-			tbl.AddRow(prefixName, errStr, "-", "-", "-")
+			tbl.AddRow(prefixName, errStr, "-")
 			continue
 		}
 
 		g5 := formatOverviewCell(res.qs.Gemini5hRemaining, res.qs.Gemini5hReset, now)
 		gw := formatOverviewCell(res.qs.GeminiWeeklyRemaining, res.qs.GeminiWeeklyReset, now)
-		c5 := formatOverviewCell(res.qs.ThirdParty5hRemaining, res.qs.ThirdParty5hReset, now)
-		cw := formatOverviewCell(res.qs.ThirdPartyWeeklyRemaining, res.qs.ThirdPartyWeeklyReset, now)
 
-		tbl.AddRow(prefixName, g5, gw, c5, cw)
+		tbl.AddRow(prefixName, g5, gw)
 	}
 
 	return tbl.Render(out)
@@ -418,11 +407,7 @@ func printQuota(w io.Writer, name string, qs *models.QuotaSummary) {
 
 	fmt.Fprintln(w, "Gemini Models:")
 	fmt.Fprintf(w, "  • 5-Hour Window: %s\n", formatWindow(qs.Gemini5hRemaining, qs.Gemini5hReset))
-	fmt.Fprintf(w, "  • Weekly Window: %s\n\n", formatWindow(qs.GeminiWeeklyRemaining, qs.GeminiWeeklyReset))
-
-	fmt.Fprintln(w, "Third-Party Models:")
-	fmt.Fprintf(w, "  • 5-Hour Window: %s\n", formatWindow(qs.ThirdParty5hRemaining, qs.ThirdParty5hReset))
-	fmt.Fprintf(w, "  • Weekly Window: %s\n", formatWindow(qs.ThirdPartyWeeklyRemaining, qs.ThirdPartyWeeklyReset))
+	fmt.Fprintf(w, "  • Weekly Window: %s\n", formatWindow(qs.GeminiWeeklyRemaining, qs.GeminiWeeklyReset))
 }
 
 func newRefreshCmd() *cobra.Command {

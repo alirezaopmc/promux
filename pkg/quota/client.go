@@ -221,7 +221,9 @@ func (c *QuotaClient) GetQuota(projectID string) (*models.QuotaSummary, error) {
 			continue
 		}
 		displayName, _ := groupMap["displayName"].(string)
-		isGemini := strings.Contains(strings.ToLower(displayName), "gemini")
+		if !strings.Contains(strings.ToLower(displayName), "gemini") {
+			continue
+		}
 
 		buckets, _ := groupMap["buckets"].([]any)
 		for _, b := range buckets {
@@ -257,22 +259,12 @@ func (c *QuotaClient) GetQuota(projectID string) (*models.QuotaSummary, error) {
 			isShort := windowLower == "5h" || strings.Contains(windowLower, "short")
 			isWeekly := strings.Contains(windowLower, "weekly")
 
-			if isGemini {
-				if isShort {
-					qs.Gemini5hRemaining = remVal
-					qs.Gemini5hReset = resetStr
-				} else if isWeekly {
-					qs.GeminiWeeklyRemaining = remVal
-					qs.GeminiWeeklyReset = resetStr
-				}
-			} else {
-				if isShort {
-					qs.ThirdParty5hRemaining = remVal
-					qs.ThirdParty5hReset = resetStr
-				} else if isWeekly {
-					qs.ThirdPartyWeeklyRemaining = remVal
-					qs.ThirdPartyWeeklyReset = resetStr
-				}
+			if isShort {
+				qs.Gemini5hRemaining = remVal
+				qs.Gemini5hReset = resetStr
+			} else if isWeekly {
+				qs.GeminiWeeklyRemaining = remVal
+				qs.GeminiWeeklyReset = resetStr
 			}
 		}
 	}
@@ -289,6 +281,9 @@ func (c *QuotaClient) GetQuota(projectID string) (*models.QuotaSummary, error) {
 				}
 				modelID, _ := bMap["modelId"].(string)
 				mid := strings.ToLower(modelID)
+				if !strings.Contains(mid, "gemini") {
+					continue
+				}
 
 				var remVal *float64
 				if rem, exists := bMap["remainingFraction"]; exists {
@@ -312,56 +307,30 @@ func (c *QuotaClient) GetQuota(projectID string) (*models.QuotaSummary, error) {
 				}
 
 				var resetStr *string
-				var isShort bool = true
+				var diff time.Duration
+				hasDiff := false
 				if rst, ok := bMap["resetTime"].(string); ok && rst != "" {
 					resetStr = &rst
 					if t, ok := ParseResetTimestamp(rst); ok {
-						diff := t.Sub(now)
-						isShort = diff <= 6*time.Hour
+						diff = t.Sub(now)
+						hasDiff = true
 					}
 				}
 
-				if strings.Contains(mid, "gemini") {
-					var diff time.Duration
-					hasDiff := false
-					if resetStr != nil {
-						if t, ok := ParseResetTimestamp(*resetStr); ok {
-							diff = t.Sub(now)
-							hasDiff = true
+				// Resets within 24 hours reflect the 5-hour rolling limit or daily exhaustion cooldown
+				if !hasDiff || diff <= 24*time.Hour {
+					if *remVal < qs.Gemini5hRemaining || qs.Gemini5hReset == nil {
+						qs.Gemini5hRemaining = *remVal
+						if resetStr != nil {
+							qs.Gemini5hReset = resetStr
 						}
 					}
-
-					// Resets within 24 hours reflect the 5-hour rolling limit or daily exhaustion cooldown
-					if !hasDiff || diff <= 24*time.Hour {
-						if *remVal < qs.Gemini5hRemaining || qs.Gemini5hReset == nil {
-							qs.Gemini5hRemaining = *remVal
-							if resetStr != nil {
-								qs.Gemini5hReset = resetStr
-							}
-						}
-					} else {
-						// Multi-day reset (> 24 hours) indicates weekly window
-						if *remVal < qs.GeminiWeeklyRemaining || qs.GeminiWeeklyReset == nil {
-							qs.GeminiWeeklyRemaining = *remVal
-							if resetStr != nil {
-								qs.GeminiWeeklyReset = resetStr
-							}
-						}
-					}
-				} else if strings.Contains(mid, "claude") || strings.Contains(mid, "gpt") {
-					if isShort {
-						if *remVal < qs.ThirdParty5hRemaining || qs.ThirdParty5hReset == nil {
-							qs.ThirdParty5hRemaining = *remVal
-							if resetStr != nil {
-								qs.ThirdParty5hReset = resetStr
-							}
-						}
-					} else {
-						if *remVal < qs.ThirdPartyWeeklyRemaining || qs.ThirdPartyWeeklyReset == nil {
-							qs.ThirdPartyWeeklyRemaining = *remVal
-							if resetStr != nil {
-								qs.ThirdPartyWeeklyReset = resetStr
-							}
+				} else {
+					// Multi-day reset (> 24 hours) indicates weekly window
+					if *remVal < qs.GeminiWeeklyRemaining || qs.GeminiWeeklyReset == nil {
+						qs.GeminiWeeklyRemaining = *remVal
+						if resetStr != nil {
+							qs.GeminiWeeklyReset = resetStr
 						}
 					}
 				}

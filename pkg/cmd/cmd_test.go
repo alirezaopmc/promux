@@ -122,6 +122,9 @@ func TestPrintQuotaGeminiWeeklyFormatWhenNil(t *testing.T) {
 	if !strings.Contains(out, "Gemini Models:") {
 		t.Fatalf("expected 'Gemini Models:' in output: %s", out)
 	}
+	if strings.Contains(out, "Third-Party Models:") {
+		t.Fatalf("unexpected 'Third-Party Models:' in output: %s", out)
+	}
 	if !strings.Contains(out, "• Weekly Window: 100.0% (-)") {
 		t.Fatalf("expected '• Weekly Window: 100.0%% (-)' in output: %s", out)
 	}

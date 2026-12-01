@@ -192,10 +192,6 @@ Quota Summary for Profile: main
 Gemini Models:
   • 5-Hour Window: 96.1% (resets in 2h 15m)
   • Weekly Window: 82.0% (resets in 3d 4h)
-
-Third-Party Models:
-  • 5-Hour Window: 100.0%
-  • Weekly Window: 31.7% (resets in 4d 12h)
 ```
 
 ### 5. Run Antigravity with Autonomous Failover

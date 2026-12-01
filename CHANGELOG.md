@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-01
+
+### Added
+- **Antigravity 2.0 Hub SSH Profile Switching**: Added `promux hub` commands and `--hub` flags on `switch`/`next` with Hub token translation, daemon discovery, and Language Server restart (`pkg/hub`, `pkg/auth/hub_token.go`, `pkg/cmd/hub.go`).
+- **Structured Quota Error Formatting & `--verbose`**: Added structured Cloud Code Assist API/priming error formatting and a global `-v`/`--verbose` flag (`pkg/quota/error.go`, `pkg/cmd/root.go`).
+
+### Removed
+- **Antigravity Third-Party Models**: Removed deprecated third-party model (Claude/GPT) quota tracking, JSON fields (`third_party_*`), `CLAUDE (5H)` / `CLAUDE (WK)` overview table columns, detail output sections, and priming eligibility checks (`pkg/models/quota.go`, `pkg/quota/client.go`, `pkg/quota/prime.go`, `pkg/cmd/quota.go`).
+
+### Security
+- **Go & Dependency Updates**: Upgraded Go toolchain to 1.27.4 and patched dependencies (`go.mod`).
+
 ## [1.1.3] - 2026-10-25
 
 ### Fixed

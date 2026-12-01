@@ -57,28 +57,14 @@ func TestIsEligibleForPrime(t *testing.T) {
 		t.Errorf("expected qs3 with nil reset and 100%% remaining to be eligible")
 	}
 
-	// Case 5: One window active, other window floating at 100% -> eligible
+	// Case 5: Partially used quota with nil reset -> ineligible
 	qs4 := &models.QuotaSummary{
-		GeminiWeeklyRemaining:     1.0,
-		GeminiWeeklyReset:         nil, // unprimed
-		ThirdPartyWeeklyRemaining: 0.90,
-		ThirdPartyWeeklyReset:     &future, // active countdown
+		GeminiWeeklyRemaining: 0.90,
+		GeminiWeeklyReset:     nil,
 	}
-	eligible, reason = IsEligibleForPrime(qs4, now, false)
-	if !eligible {
-		t.Errorf("expected qs4 with unprimed Gemini weekly to be eligible, got: %s", reason)
-	}
-
-	// Case 6: Both windows have active future countdowns -> ineligible
-	qs5 := &models.QuotaSummary{
-		GeminiWeeklyRemaining:     0.90,
-		GeminiWeeklyReset:         &future,
-		ThirdPartyWeeklyRemaining: 0.90,
-		ThirdPartyWeeklyReset:     &future,
-	}
-	eligible, _ = IsEligibleForPrime(qs5, now, false)
+	eligible, _ = IsEligibleForPrime(qs4, now, false)
 	if eligible {
-		t.Errorf("expected qs5 with both windows active to be ineligible")
+		t.Errorf("expected qs4 with nil reset and <100%% remaining to be ineligible")
 	}
 }
 

@@ -114,11 +114,11 @@ func TestQuotaClientMock(t *testing.T) {
 	if qs.Gemini5hRemaining != 0.85 || qs.GeminiWeeklyRemaining != 0.95 {
 		t.Fatalf("unexpected gemini quota: %+v", qs)
 	}
-	if qs.ThirdParty5hRemaining != 0.60 || qs.ThirdPartyWeeklyRemaining != 0.75 {
-		t.Fatalf("unexpected 3p quota: %+v", qs)
+	if qs.MinShortWindow() != 0.85 {
+		t.Fatalf("expected MinShortWindow 0.85, got %f", qs.MinShortWindow())
 	}
-	if qs.MinShortWindow() != 0.60 {
-		t.Fatalf("expected MinShortWindow 0.60, got %f", qs.MinShortWindow())
+	if qs.MinWeekly() != 0.95 {
+		t.Fatalf("expected MinWeekly 0.95, got %f", qs.MinWeekly())
 	}
 }
 
@@ -280,7 +280,7 @@ func TestQuotaClientUserQuotaMissingResetTime(t *testing.T) {
 	}
 }
 
-func TestQuotaClientThirdPartyWeeklyDoesNotClobber5h(t *testing.T) {
+func TestQuotaClientIgnoresNonGeminiBuckets(t *testing.T) {
 	reset5h := time.Now().UTC().Add(4 * time.Hour).Format(time.RFC3339)
 	resetWeekly := time.Now().UTC().Add(3 * 24 * time.Hour).Format(time.RFC3339)
 
@@ -290,11 +290,21 @@ func TestQuotaClientThirdPartyWeeklyDoesNotClobber5h(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"groups": []any{
 					map[string]any{
+						"displayName": "Gemini Models",
+						"buckets": []any{
+							map[string]any{
+								"window":            "5h",
+								"remainingFraction": 0.90,
+								"resetTime":         reset5h,
+							},
+						},
+					},
+					map[string]any{
 						"displayName": "Claude and GPT models",
 						"buckets": []any{
 							map[string]any{
 								"window":            "5h",
-								"remainingFraction": 1.0,
+								"remainingFraction": 0.10,
 								"resetTime":         reset5h,
 							},
 							map[string]any{
@@ -313,7 +323,7 @@ func TestQuotaClientThirdPartyWeeklyDoesNotClobber5h(t *testing.T) {
 				"buckets": []any{
 					map[string]any{
 						"modelId":           "claude-sonnet-4-6",
-						"remainingFraction": 0.25,
+						"remainingFraction": 0.0,
 						"resetTime":         resetWeekly,
 					},
 				},
@@ -330,18 +340,14 @@ func TestQuotaClientThirdPartyWeeklyDoesNotClobber5h(t *testing.T) {
 		t.Fatalf("GetQuota failed: %v", err)
 	}
 
-	// ThirdParty 5h quota should remain 1.0 and reset5h, NOT overwritten by 0.25 and resetWeekly
-	if qs.ThirdParty5hRemaining != 1.0 {
-		t.Fatalf("expected ThirdParty5hRemaining=1.0, got %f", qs.ThirdParty5hRemaining)
+	if qs.Gemini5hRemaining != 0.90 {
+		t.Fatalf("expected Gemini5hRemaining=0.90, got %f", qs.Gemini5hRemaining)
 	}
-	if qs.ThirdParty5hReset == nil || *qs.ThirdParty5hReset != reset5h {
-		t.Fatalf("expected ThirdParty5hReset=%s, got %v", reset5h, qs.ThirdParty5hReset)
+	if qs.GeminiWeeklyRemaining != 1.0 {
+		t.Fatalf("expected GeminiWeeklyRemaining=1.0, got %f", qs.GeminiWeeklyRemaining)
 	}
-	if qs.ThirdPartyWeeklyRemaining != 0.25 {
-		t.Fatalf("expected ThirdPartyWeeklyRemaining=0.25, got %f", qs.ThirdPartyWeeklyRemaining)
-	}
-	if qs.ThirdPartyWeeklyReset == nil || *qs.ThirdPartyWeeklyReset != resetWeekly {
-		t.Fatalf("expected ThirdPartyWeeklyReset=%s, got %v", resetWeekly, qs.ThirdPartyWeeklyReset)
+	if qs.GeminiWeeklyReset != nil {
+		t.Fatalf("expected GeminiWeeklyReset=nil, got %v", qs.GeminiWeeklyReset)
 	}
 }
 

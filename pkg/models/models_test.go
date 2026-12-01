@@ -82,12 +82,10 @@ func TestJSONStateUnmarshal(t *testing.T) {
 func TestQuotaSummary(t *testing.T) {
 	q := NewQuotaSummary()
 	q.Gemini5hRemaining = 0.8
-	q.ThirdParty5hRemaining = 0.5
 	q.GeminiWeeklyRemaining = 0.9
-	q.ThirdPartyWeeklyRemaining = 0.95
 
-	if q.MinShortWindow() != 0.5 {
-		t.Fatalf("expected MinShortWindow 0.5, got %v", q.MinShortWindow())
+	if q.MinShortWindow() != 0.8 {
+		t.Fatalf("expected MinShortWindow 0.8, got %v", q.MinShortWindow())
 	}
 	if q.MinWeekly() != 0.9 {
 		t.Fatalf("expected MinWeekly 0.9, got %v", q.MinWeekly())

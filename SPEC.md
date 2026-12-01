@@ -214,10 +214,10 @@ Error: Tool 'claude' does not support 'quota'. Supported capabilities: vault
 Reset times are embedded directly into each quota cell following the remaining percentage, eliminating the obsolete `NEXT RESET (UTC)` column:
 
 ```text
-ACTIVE  PROFILE           GEMINI (5H)          GEMINI (WK)          CLAUDE (5H)          CLAUDE (WK)         
----------------------------------------------------------------------------------------------------------
-*       work              98.0% (2h 15m)       85.0% (3d 4h)        100.0% (-)           92.5% (4d 1h)       
-        personal          45.2% (35m)          62.0% (1d 8h)        80.0% (1h 10m)       75.0% (2d 6h)       
+ACTIVE  PROFILE           GEMINI (5H)          GEMINI (WK)         
+-----------------------------------------------------------------
+*       work              98.0% (2h 15m)       85.0% (3d 4h)       
+        personal          45.2% (35m)          62.0% (1d 8h)       
 ```
 
 - If time remaining exceeds 1 day: formatted as `{days}d {hours}h` (e.g. `3d 4h`).
@@ -233,8 +233,6 @@ MODEL GROUP              WINDOW     REMAINING & RESET
 --------------------------------------------------------------------------------
 Gemini Models            5h         98.0% (2h 15m left - 14:15 UTC)
 Gemini Models            weekly     85.0% (3d 4h left - Sep 12 16:00 UTC)
-Claude & GPT Models      5h         100.0% (-)
-Claude & GPT Models      weekly     92.5% (4d 1h left - Sep 13 18:00 UTC)
 ```
 
 ### 5.3 JSON Schema Extension
@@ -260,7 +258,7 @@ Manual profile selection (`promux switch <name>`) requires developers to guess a
 
 Smart quota-aware profile switching adds automated quota-evaluated rotation:
 ```bash
-promux switch --smart [--model {gemini,claude,gpt}]
+promux switch --smart [--model gemini]
 ```
 It queries live Cloud Code Assist API quotas across candidate standby accounts, filters out exhausted profiles, ranks candidates by highest available quota, hot-swaps to the best profile, and conditionally applies cooldown to the departed account.
 
@@ -268,7 +266,6 @@ It queries live Cloud Code Assist API quotas across candidate standby accounts, 
 1. **Candidate Scope:** Queries all standby accounts in `AccountState.STANDBY` (enabled and not currently in active cooldown), strictly excluding the currently active profile.
 2. **Model Evaluation:**
    - `--model gemini` (default): evaluates `gemini_5h_remaining` and `gemini_weekly_remaining`.
-   - `--model claude` or `--model gpt`: evaluates `third_party_5h_remaining` and `third_party_weekly_remaining` (the shared third-party model quota bucket in Cloud Code Assist).
 3. **Disqualification:** Discards candidates if the API quota fetch fails or if remaining quota fraction is non-positive (`<= 0.0`) in either 5-hour or weekly windows.
 4. **Ranking Metric:**
    - **Primary:** Highest 5-hour available quota fraction (`five_hour_remaining` descending).

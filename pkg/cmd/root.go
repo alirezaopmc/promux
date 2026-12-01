@@ -11,7 +11,7 @@ import (
 )
 
 var (
-	Version   = "1.1.3"
+	Version   = "1.2.0"
 	ToolName  = "agy"
 	JSONOut   = false
 	DebugMode = false

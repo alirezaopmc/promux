@@ -471,13 +471,13 @@ func TestE2E_CLIQuota(t *testing.T) {
 			"85.0%",
 			"Weekly Window:",
 			"95.0%",
-			"Third-Party Models:",
-			"60.0%",
-			"75.0%",
 		} {
 			if !strings.Contains(out, exp) {
 				t.Fatalf("expected quota output to contain %q, got:\n%s", exp, out)
 			}
+		}
+		if strings.Contains(out, "Third-Party Models:") {
+			t.Fatalf("unexpected third-party models section in quota output:\n%s", out)
 		}
 	})
 
@@ -522,9 +522,6 @@ func TestE2E_CLIQuota(t *testing.T) {
 		if qs.Gemini5hRemaining != 0.85 || qs.GeminiWeeklyRemaining != 0.95 {
 			t.Fatalf("unexpected gemini quota: %+v", qs)
 		}
-		if qs.ThirdParty5hRemaining != 0.60 || qs.ThirdPartyWeeklyRemaining != 0.75 {
-			t.Fatalf("unexpected third-party quota: %+v", qs)
-		}
 	})
 
 	t.Run("quota target account flag", func(t *testing.T) {
@@ -561,8 +558,11 @@ func TestE2E_CLIQuota(t *testing.T) {
 		if err != nil {
 			t.Fatalf("quota --all failed: %v", err)
 		}
-		if !strings.Contains(out, "PROFILE") || !strings.Contains(out, "GEMINI (5H)") {
+		if !strings.Contains(out, "PROFILE") || !strings.Contains(out, "GEMINI (5H)") || !strings.Contains(out, "GEMINI (WK)") {
 			t.Fatalf("unexpected quota --all header: %s", out)
+		}
+		if strings.Contains(out, "CLAUDE") {
+			t.Fatalf("unexpected CLAUDE column in quota --all output: %s", out)
 		}
 		if !strings.Contains(out, "main-user") || !strings.Contains(out, "secondary-user") {
 			t.Fatalf("expected both accounts in quota --all output: %s", out)

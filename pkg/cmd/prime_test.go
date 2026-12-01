@@ -417,10 +417,8 @@ func TestQuotaCmd_PrimeAllAccounts(t *testing.T) {
 	cache := quota.NewCache(store.Home)
 
 	qsBeta := &models.QuotaSummary{
-		Gemini5hRemaining:         1.0,
-		GeminiWeeklyRemaining:     0.8,
-		ThirdParty5hRemaining:     1.0,
-		ThirdPartyWeeklyRemaining: 0.8,
+		Gemini5hRemaining:     1.0,
+		GeminiWeeklyRemaining: 0.8,
 	}
 	_ = cache.Set("beta", qsBeta)
 
@@ -431,11 +429,9 @@ func TestQuotaCmd_PrimeAllAccounts(t *testing.T) {
 	primeAllEligibleFunc = func(ctx context.Context, s *storage.StorageEngine, c *quota.QuotaCache, force bool) ([]quota.PrimeResult, error) {
 		primeAllCalled = true
 		qsAlpha := &models.QuotaSummary{
-			Gemini5hRemaining:         1.0,
-			GeminiWeeklyRemaining:     1.0,
-			GeminiWeeklyReset:         &newReset,
-			ThirdParty5hRemaining:     1.0,
-			ThirdPartyWeeklyRemaining: 1.0,
+			Gemini5hRemaining:     1.0,
+			GeminiWeeklyRemaining: 1.0,
+			GeminiWeeklyReset:     &newReset,
 		}
 		_ = c.Set("alpha", qsAlpha)
 		return []quota.PrimeResult{
@@ -484,11 +480,9 @@ func TestQuotaCmd_PrimeAllAccounts_JSON(t *testing.T) {
 
 	primeAllEligibleFunc = func(ctx context.Context, s *storage.StorageEngine, c *quota.QuotaCache, force bool) ([]quota.PrimeResult, error) {
 		qsAlpha := &models.QuotaSummary{
-			Gemini5hRemaining:         1.0,
-			GeminiWeeklyRemaining:     1.0,
-			GeminiWeeklyReset:         &newReset,
-			ThirdParty5hRemaining:     1.0,
-			ThirdPartyWeeklyRemaining: 1.0,
+			Gemini5hRemaining:     1.0,
+			GeminiWeeklyRemaining: 1.0,
+			GeminiWeeklyReset:     &newReset,
 		}
 		_ = c.Set("alpha", qsAlpha)
 		return []quota.PrimeResult{
@@ -538,11 +532,9 @@ func TestQuotaCmd_PrimeSingleAccount(t *testing.T) {
 				t.Errorf("expected target 'gamma', got %s", acct)
 			}
 			qsGamma := &models.QuotaSummary{
-				Gemini5hRemaining:         1.0,
-				GeminiWeeklyRemaining:     1.0,
-				GeminiWeeklyReset:         &newReset,
-				ThirdParty5hRemaining:     1.0,
-				ThirdPartyWeeklyRemaining: 1.0,
+				Gemini5hRemaining:     1.0,
+				GeminiWeeklyRemaining: 1.0,
+				GeminiWeeklyReset:     &newReset,
 			}
 			_ = c.Set("gamma", qsGamma)
 			return &quota.PrimeResult{
@@ -570,11 +562,9 @@ func TestQuotaCmd_PrimeSingleAccount(t *testing.T) {
 	t.Run("single account json output", func(t *testing.T) {
 		primeAccountFunc = func(ctx context.Context, s *storage.StorageEngine, c *quota.QuotaCache, acct string, f bool) (*quota.PrimeResult, error) {
 			qsGamma := &models.QuotaSummary{
-				Gemini5hRemaining:         1.0,
-				GeminiWeeklyRemaining:     1.0,
-				GeminiWeeklyReset:         &newReset,
-				ThirdParty5hRemaining:     1.0,
-				ThirdPartyWeeklyRemaining: 1.0,
+				Gemini5hRemaining:     1.0,
+				GeminiWeeklyRemaining: 1.0,
+				GeminiWeeklyReset:     &newReset,
 			}
 			_ = c.Set("gamma", qsGamma)
 			return &quota.PrimeResult{
@@ -600,10 +590,8 @@ func TestQuotaCmd_PrimeSingleAccount(t *testing.T) {
 	t.Run("ineligible account skips announcement", func(t *testing.T) {
 		primeAccountFunc = func(ctx context.Context, s *storage.StorageEngine, c *quota.QuotaCache, acct string, f bool) (*quota.PrimeResult, error) {
 			qsGamma := &models.QuotaSummary{
-				Gemini5hRemaining:         0.9,
-				GeminiWeeklyRemaining:     0.9,
-				ThirdParty5hRemaining:     0.9,
-				ThirdPartyWeeklyRemaining: 0.9,
+				Gemini5hRemaining:     0.9,
+				GeminiWeeklyRemaining: 0.9,
 			}
 			_ = c.Set("gamma", qsGamma)
 			return &quota.PrimeResult{
