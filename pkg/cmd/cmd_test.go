@@ -156,19 +156,19 @@ func TestCLIProfileWorkflow(t *testing.T) {
 	// Whoami
 	out, err = executeCommand("whoami")
 	if err != nil {
-		t.Fatalf("whoami failed: %v", err)
+		t.Fatalf("whoami failed: %v (output: %s)", err, out)
 	}
 
 	// List
 	out, err = executeCommand("list")
 	if err != nil {
-		t.Fatalf("list failed: %v", err)
+		t.Fatalf("list failed: %v (output: %s)", err, out)
 	}
 
 	// Tools
 	out, err = executeCommand("tools")
 	if err != nil {
-		t.Fatalf("tools failed: %v", err)
+		t.Fatalf("tools failed: %v (output: %s)", err, out)
 	}
 }
 

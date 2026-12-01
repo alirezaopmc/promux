@@ -100,7 +100,7 @@ func DetectCodeAssistURL(geminiHome string) string {
 	if err != nil {
 		return CodeAssistBaseURL
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	// Read last 100 lines
 	var lines []string

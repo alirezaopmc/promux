@@ -1,7 +1,6 @@
 # Promux
 
 [![CI](https://github.com/alirezaopmc/promux/actions/workflows/ci.yml/badge.svg)](https://github.com/alirezaopmc/promux/actions/workflows/ci.yml)
-[![CodeQL](https://github.com/alirezaopmc/promux/actions/workflows/codeql.yml/badge.svg)](https://github.com/alirezaopmc/promux/actions/workflows/codeql.yml)
 [![Go Reference](https://pkg.go.dev/badge/github.com/alirezaopmc/promux.svg)](https://pkg.go.dev/github.com/alirezaopmc/promux)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 

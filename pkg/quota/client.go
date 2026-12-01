@@ -48,12 +48,10 @@ func getCandidateURLsWithDefaults(baseURL, endpoint, prodURL, dailyURL string) [
 	candidates = append(candidates, primary+endpoint)
 
 	var peer string
-	if primary == daily {
+	switch primary {
+	case daily:
 		peer = prod
-	} else if primary == prod {
-		peer = daily
-	} else {
-		// Custom primary URL: try both daily and prod as secondary fallbacks
+	default:
 		peer = daily
 	}
 
