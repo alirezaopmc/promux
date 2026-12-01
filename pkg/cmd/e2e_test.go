@@ -558,11 +558,11 @@ func TestE2E_CLIQuota(t *testing.T) {
 		if err != nil {
 			t.Fatalf("quota --all failed: %v", err)
 		}
-		if !strings.Contains(out, "PROFILE") || !strings.Contains(out, "GEMINI (5H)") || !strings.Contains(out, "GEMINI (WK)") {
+		if !strings.Contains(out, "PROFILE") || !strings.Contains(out, "5H") || !strings.Contains(out, "WK") {
 			t.Fatalf("unexpected quota --all header: %s", out)
 		}
-		if strings.Contains(out, "CLAUDE") {
-			t.Fatalf("unexpected CLAUDE column in quota --all output: %s", out)
+		if strings.Contains(out, "GEMINI (") || strings.Contains(out, "CLAUDE") {
+			t.Fatalf("unexpected verbose model prefix in quota --all output: %s", out)
 		}
 		if !strings.Contains(out, "main-user") || !strings.Contains(out, "secondary-user") {
 			t.Fatalf("expected both accounts in quota --all output: %s", out)

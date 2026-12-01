@@ -214,16 +214,13 @@ Error: Tool 'claude' does not support 'quota'. Supported capabilities: vault
 Reset times are embedded directly into each quota cell following the remaining percentage, eliminating the obsolete `NEXT RESET (UTC)` column:
 
 ```text
-ACTIVE  PROFILE           GEMINI (5H)          GEMINI (WK)         
------------------------------------------------------------------
-*       work              98.0% (2h 15m)       85.0% (3d 4h)       
-        personal          45.2% (35m)          62.0% (1d 8h)       
+  PROFILE   5H           WK
+* work       98% (2h15m)  85% (3d4h)
+  personal   45% (35m)   100%
 ```
 
-- If time remaining exceeds 1 day: formatted as `{days}d {hours}h` (e.g. `3d 4h`).
-- If time remaining is under 24 hours: formatted as `{hours}h {minutes}m` (e.g. `2h 15m`).
-- If time remaining is under 1 hour: formatted as `{minutes}m` (e.g. `35m`).
-- If timestamp is missing or empty: formatted as `-` (e.g. `100.0% (-)`).
+- Overview cells use rounded whole-number percentages (`100%`, `98%`) and compact durations (`3d4h`, `2h15m`, `35m`).
+- If a reset timestamp is missing or empty in the overview table, the countdown suffix is omitted (e.g. `100%`). Detail mode continues to display `(-)` (e.g. `100.0% (-)`).
 
 ### 5.2 Single-Profile Detail Mode
 ```text

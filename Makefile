@@ -1,6 +1,6 @@
 .PHONY: build test vet lint clean install
 
-VERSION ?= 1.2.0
+VERSION ?= 1.2.1
 LDFLAGS = -X github.com/alirezaopmc/promux/pkg/cmd.Version=$(VERSION)
 
 build:

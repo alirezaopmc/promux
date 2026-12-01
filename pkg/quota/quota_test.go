@@ -39,12 +39,26 @@ func TestFormatters(t *testing.T) {
 		t.Fatalf("expected '1d 4h', got %s", got)
 	}
 
+	// Compact durations
+	if got := FormatCompactResetDuration(h2m15, now); got != "2h15m" {
+		t.Fatalf("expected '2h15m', got %s", got)
+	}
+	if got := FormatCompactResetDuration(d1h4, now); got != "1d4h" {
+		t.Fatalf("expected '1d4h', got %s", got)
+	}
+
 	// Percentages
 	if got := FormatPercentage(0.854); got != "85.4%" {
 		t.Fatalf("expected '85.4%%', got %s", got)
 	}
 	if got := FormatPercentage(1.0); got != "100.0%" {
 		t.Fatalf("expected '100.0%%', got %s", got)
+	}
+	if got := FormatWholePercentage(0.926); got != "93%" {
+		t.Fatalf("expected '93%%', got %s", got)
+	}
+	if got := FormatWholePercentage(1.0); got != "100%" {
+		t.Fatalf("expected '100%%', got %s", got)
 	}
 }
 

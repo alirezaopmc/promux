@@ -96,17 +96,17 @@ func TestCLIProfileWorkflow(t *testing.T) {
 func TestFormatOverviewCell(t *testing.T) {
 	now := time.Date(2026, 10, 24, 12, 0, 0, 0, time.UTC)
 
-	// Missing reset timestamp formats as "(-)"
+	// Missing reset timestamp omits "(-)" and uses whole percentage
 	res := formatOverviewCell(1.0, nil, now)
-	if !strings.Contains(res, "100.0%") || !strings.Contains(res, "(-)") {
-		t.Fatalf("expected '100.0%% (-)', got %q", res)
+	if !strings.Contains(res, "100%") || strings.Contains(res, "(-)") {
+		t.Fatalf("expected '100%%' without '(-)', got %q", res)
 	}
 
-	// Active countdown formats with duration
-	future := now.Add(2 * time.Hour).Format(time.RFC3339)
+	// Active countdown formats with compact duration (no spaces)
+	future := now.Add(2*time.Hour + 15*time.Minute).Format(time.RFC3339)
 	resWithCountdown := formatOverviewCell(0.85, &future, now)
-	if !strings.Contains(resWithCountdown, "85.0%") || !strings.Contains(resWithCountdown, "2h") {
-		t.Fatalf("expected '85.0%% (2h)', got %q", resWithCountdown)
+	if !strings.Contains(resWithCountdown, "85%") || !strings.Contains(resWithCountdown, "(2h15m)") {
+		t.Fatalf("expected '85%% (2h15m)', got %q", resWithCountdown)
 	}
 }
 

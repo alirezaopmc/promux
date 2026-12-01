@@ -317,7 +317,7 @@ func listAllQuotas(out io.Writer, store *storage.StorageEngine, cache *quota.Quo
 		return enc.Encode(records)
 	}
 
-	tbl := terminal.NewTable("  PROFILE", "GEMINI (5H)", "GEMINI (WK)")
+	tbl := terminal.NewTable("  PROFILE", "5H", "WK")
 
 	for _, res := range results {
 		prefix := " "
@@ -343,8 +343,8 @@ func listAllQuotas(out io.Writer, store *storage.StorageEngine, cache *quota.Quo
 }
 
 func formatOverviewCell(fraction float64, resetStr *string, now time.Time) string {
-	pctRaw := quota.FormatPercentage(fraction)
-	pctFormatted := fmt.Sprintf("%6s", pctRaw)
+	pctRaw := quota.FormatWholePercentage(fraction)
+	pctFormatted := fmt.Sprintf("%4s", pctRaw)
 
 	var pct string
 	if fraction > 0.5 {
@@ -357,14 +357,14 @@ func formatOverviewCell(fraction float64, resetStr *string, now time.Time) strin
 
 	if resetStr != nil && *resetStr != "" {
 		if t, ok := quota.ParseResetTimestamp(*resetStr); ok {
-			countdown := quota.FormatResetDuration(t, now)
+			countdown := quota.FormatCompactResetDuration(t, now)
 			if countdown != "" && countdown != "-" && countdown != "now" {
 				return fmt.Sprintf("%s (%s)", pct, countdown)
 			}
 		}
 	}
 
-	return fmt.Sprintf("%s (-)", pct)
+	return pct
 }
 
 func formatResetRelative(resetStr *string, now time.Time) string {
