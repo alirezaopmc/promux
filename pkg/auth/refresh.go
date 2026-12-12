@@ -393,3 +393,40 @@ func refreshStandbyProfileWithAgy(ctx context.Context, agyPath, liveToken, token
 	}
 	return nil
 }
+
+// RefreshAccountTokenRecorded renews accountName like RefreshAccountTokenWithContext and persists
+// whether its refresh token was revoked (ErrTokenRevoked), so `promux hub status` can flag profiles
+// that need a fresh login. A real refresh clears a previously recorded revocation. Callers must NOT
+// hold store.LockFile.
+func RefreshAccountTokenRecorded(ctx context.Context, store *storage.StorageEngine, accountName string, force bool) (bool, error) {
+	refreshed, err := RefreshAccountTokenWithContext(ctx, store, accountName, force)
+	switch {
+	case errors.Is(err, ErrTokenRevoked):
+		if recErr := setRefreshRevokedAt(ctx, store, accountName, true); recErr != nil {
+			return false, errors.Join(err, recErr)
+		}
+	case err == nil && refreshed:
+		if recErr := setRefreshRevokedAt(ctx, store, accountName, false); recErr != nil {
+			return refreshed, recErr
+		}
+	}
+	return refreshed, err
+}
+
+func setRefreshRevokedAt(ctx context.Context, store *storage.StorageEngine, accountName string, revoked bool) error {
+	return store.Transaction(ctx, func(state *models.State) error {
+		acct, ok := state.Accounts[accountName]
+		if !ok || acct == nil {
+			return nil
+		}
+		if !revoked {
+			acct.RefreshRevokedAt = nil
+			return nil
+		}
+		if acct.RefreshRevokedAt == nil {
+			now := time.Now().UTC()
+			acct.RefreshRevokedAt = &now
+		}
+		return nil
+	})
+}

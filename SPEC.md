@@ -1,7 +1,7 @@
 # Promux Technical Specification
 
 > **Package:** `github.com/alirezaopmc/promux`  
-> **Version:** `1.2.2`  
+> **Version:** `1.3.0`  
 > **Language:** Go `1.26+`  
 
 ## 1. Overview

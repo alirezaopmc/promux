@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-12
+
+### Added
+- **`promux hub refresh`**: Force-renews OAuth tokens for a named profile or for every saved profile (`--all`). Renewing the Hub active profile also updates the Hub live token file, preserving `writer_id` (`pkg/hub/refresh.go`, `pkg/cmd/hub.go`).
+- **Hub profile health in `promux hub status`**: Lists every saved profile with access-token expiry, the Hub active marker, and a re-login flag when its refresh token was revoked (`refresh_revoked_at`, `pkg/hub/hub.go`, `pkg/models/account.go`).
+
+### Changed
+- **Watcher refreshes all saved profiles**: `promux watch` renews every saved profile whose access token has expired, not only the CLI and Hub active ones, so standby profiles stay fresh (`pkg/watcher/watcher.go`).
+
 ## [1.2.2] - 2026-12-12
 
 ### Fixed

@@ -141,6 +141,9 @@ func renderHubStatus(out io.Writer, st *hub.StatusResult, detailed bool) error {
 		fmt.Fprintf(out, "Hub Token Path:     %s\n", st.HubTokenPath)
 		fmt.Fprintf(out, "Live Token Email:   %s\n", liveEmail)
 		fmt.Fprintf(out, "Live Token Expiry:  %s\n", liveExpiry)
+		if err := renderProfileTable(out, st.Profiles); err != nil {
+			return err
+		}
 	}
 
 	if len(st.Daemons) == 0 {
@@ -175,6 +178,40 @@ func renderHubStatus(out io.Writer, st *hub.StatusResult, detailed bool) error {
 	return tbl.Render(out)
 }
 
+func renderProfileTable(out io.Writer, profiles []hub.ProfileStatus) error {
+	if len(profiles) == 0 {
+		_, err := fmt.Fprintln(out, "Saved Profiles:     none")
+		return err
+	}
+	fmt.Fprintln(out, "Saved Profiles:")
+	tbl := terminal.NewTable("  PROFILE", "HUB", "EMAIL", "ACCESS EXPIRY", "STATUS")
+	for _, p := range profiles {
+		hubMark := ""
+		if p.HubActive {
+			hubMark = "*"
+		}
+		email := p.Email
+		if email == "" {
+			email = "-"
+		}
+		expiry := p.AccessExpiry
+		if expiry == "" {
+			expiry = "-"
+		}
+		status := color.GreenString("ok")
+		switch {
+		case p.RefreshRevokedAt != nil:
+			status = color.RedString("re-login needed (refresh token revoked)")
+		case p.TokenMissing:
+			status = color.RedString("token missing")
+		case p.AccessExpired:
+			status = color.YellowString("access expired (refreshes on next use)")
+		}
+		tbl.AddRow("  "+p.Name, hubMark, email, expiry, status)
+	}
+	return tbl.Render(out)
+}
+
 func newHubCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "hub",
@@ -193,6 +230,7 @@ and coordinate graceful Hub language_server restarts while sharing the agy profi
 	cmd.AddCommand(newHubSwitchCmd())
 	cmd.AddCommand(newHubNextCmd())
 	cmd.AddCommand(newHubSaveCmd())
+	cmd.AddCommand(newHubRefreshCmd())
 	cmd.AddCommand(newHubWhoamiCmd())
 	cmd.AddCommand(newHubStatusCmd())
 	cmd.AddCommand(newHubRestartCmd())
@@ -340,6 +378,63 @@ func newHubSaveCmd() *cobra.Command {
 	cmd.Flags().StringVar(&email, "email", "", "Account email address (auto-detected from id_token_email if omitted)")
 	cmd.Flags().StringVar(&project, "project", "", "Cloud companion project ID")
 	cmd.Flags().StringVar(&planType, "plan", "STANDARD", "Plan type (e.g. STANDARD, PRO)")
+	return cmd
+}
+
+func newHubRefreshCmd() *cobra.Command {
+	var all bool
+
+	cmd := &cobra.Command{
+		Use:   "refresh [name]",
+		Short: "Force-renew OAuth tokens for a profile, or for every saved profile with --all",
+		Long: `Force-renew OAuth tokens now, without waiting for expiry. If the target is the Hub active
+profile, the renewed token is also written to the Hub live token file (writer_id preserved).
+
+If a refresh token has been revoked, the profile is flagged in 'promux hub status'. Log in again in
+the Antigravity Hub app and run 'promux hub save <name>' to store the new token.`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if all && len(args) > 0 {
+				return fmt.Errorf("pass either a profile name or --all, not both")
+			}
+			if !all && len(args) == 0 {
+				return fmt.Errorf("specify a profile name or --all")
+			}
+			var names []string
+			if len(args) == 1 {
+				names = args
+			}
+
+			results, err := hub.RefreshProfiles(cmdContext(cmd), GetStorage(), names)
+			out := cmd.OutOrStdout()
+			if JSONOut {
+				if werr := writeJSON(out, results); werr != nil {
+					return werr
+				}
+				return err
+			}
+
+			if len(results) == 0 {
+				fmt.Fprintln(out, "• No saved profiles to refresh")
+				return nil
+			}
+			failed := 0
+			for _, res := range results {
+				if res.Error != "" {
+					failed++
+					fmt.Fprintf(out, "✗ %s: %s\n", res.Profile, res.Error)
+					continue
+				}
+				fmt.Fprintf(out, "✓ Refreshed '%s'\n", res.Profile)
+			}
+			if failed > 0 {
+				return fmt.Errorf("%d of %d profile(s) failed to refresh", failed, len(results))
+			}
+			return nil
+		},
+	}
+
+	cmd.Flags().BoolVar(&all, "all", false, "Refresh every saved profile")
 	return cmd
 }
 
