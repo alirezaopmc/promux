@@ -25,6 +25,9 @@ type AccountMeta struct {
 	Email         *string    `json:"email"`
 	ProjectID     *string    `json:"project_id"`
 	PlanType      string     `json:"plan_type"`
+	// RefreshRevokedAt is set when the last refresh attempt was rejected with invalid_grant,
+	// meaning the profile needs a fresh login and `promux hub save`. Cleared on a successful refresh.
+	RefreshRevokedAt *time.Time `json:"refresh_revoked_at,omitempty"`
 }
 
 func (a *AccountMeta) State(now time.Time) AccountState {
@@ -62,9 +65,10 @@ type RotationResult struct {
 func (a *AccountMeta) UnmarshalJSON(data []byte) error {
 	type Alias AccountMeta
 	aux := &struct {
-		CooldownUntil *string `json:"cooldown_until"`
-		SavedAt       *string `json:"saved_at"`
-		LastUsedAt    *string `json:"last_used_at"`
+		CooldownUntil    *string `json:"cooldown_until"`
+		SavedAt          *string `json:"saved_at"`
+		LastUsedAt       *string `json:"last_used_at"`
+		RefreshRevokedAt *string `json:"refresh_revoked_at"`
 		*Alias
 	}{
 		Alias: (*Alias)(a),
@@ -87,5 +91,6 @@ func (a *AccountMeta) UnmarshalJSON(data []byte) error {
 	a.CooldownUntil = parseTime(aux.CooldownUntil)
 	a.SavedAt = parseTime(aux.SavedAt)
 	a.LastUsedAt = parseTime(aux.LastUsedAt)
+	a.RefreshRevokedAt = parseTime(aux.RefreshRevokedAt)
 	return nil
 }

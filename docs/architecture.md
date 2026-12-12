@@ -51,6 +51,9 @@ For inactive standby accounts, `PrimeAccount` acquires `manager.lock`, backs up 
 Antigravity Hub SSH stores its live OAuth token separately at `~/.gemini/jetski-standalone-oauth-token` (requiring a persistent `writer_id`) and runs `language_server` daemons discovered via `~/.gemini/antigravity/daemon/ls_*.json`.
 
 - `promux hub save <name>` imports the Hub live token into the shared `agy` vault, strips `writer_id`, infers email from `id_token_email`, and marks `hub_active`.
+- `promux hub refresh <name>` / `promux hub refresh --all` force-renews saved profiles' OAuth tokens. The Hub active profile's renewed token is written back to the Hub live file with `writer_id` preserved. A revoked refresh token (`invalid_grant`) is recorded as `refresh_revoked_at` on the profile; a successful refresh clears it.
+- `promux hub status` lists every saved profile with its access-token expiry, the Hub active marker, and a re-login flag for profiles with a revoked refresh token.
+- The watcher (`promux watch`) renews every saved profile whose access token has expired, so standby profiles stay fresh as well as the Hub active one.
 - `promux hub switch <name>` / `promux hub next` refreshes expired tokens, preserves `writer_id`, updates `hub_active`, and gracefully restarts Hub `language_server` processes (using a detached helper if invoked inside a target process tree).
 - `promux switch <name> --hub` and `promux next --hub` update both CLI and Hub profiles together.
 

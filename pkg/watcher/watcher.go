@@ -257,34 +257,40 @@ func (w *LogWatcher) checkAutoPrime(ctx context.Context) {
 	}
 }
 
-func (w *LogWatcher) refreshActiveTokens(ctx context.Context) {
+// refreshSavedTokens renews every saved profile whose access token has expired. The vault is shared
+// and any profile can become the Hub active one, so standby profiles are kept fresh too. Renewal of
+// the Hub active profile also updates the Hub live token file.
+func (w *LogWatcher) refreshSavedTokens(ctx context.Context) {
 	if w.Storage == nil {
 		return
 	}
 
-	var refreshedCLI string
-	active, err := w.Storage.GetActiveProfile()
+	state, err := w.Storage.LoadState()
 	if err != nil {
-		logPrintf("[token-refresh] Error loading active profile: %v", err)
-	} else if active != nil {
-		refreshedCLI = active.Name
-		refreshed, err := auth.RefreshAccountTokenWithContext(ctx, w.Storage, active.Name, false)
-		if err != nil {
-			logPrintf("[token-refresh] Error refreshing CLI active profile %s: %v", active.Name, err)
-		} else if refreshed {
-			logPrintf("[token-refresh] Proactively refreshed token for %s", active.Name)
-		}
+		logPrintf("[token-refresh] Error loading state: %v", err)
+		return
 	}
 
-	hubActive, err := w.Storage.GetHubActiveProfile()
-	if err != nil {
-		logPrintf("[token-refresh] Error loading hub active profile: %v", err)
-	} else if hubActive != nil && hubActive.Name != refreshedCLI {
-		refreshed, err := auth.RefreshAccountTokenWithContext(ctx, w.Storage, hubActive.Name, false)
+	names := make([]string, 0, len(state.Accounts))
+	for name := range state.Accounts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		if ctx.Err() != nil {
+			return
+		}
+		// A revoked refresh token cannot be renewed here; retrying every tick would only spam the
+		// OAuth endpoint. The profile stays flagged in `promux hub status` until it is saved again.
+		if acct := state.Accounts[name]; acct != nil && acct.RefreshRevokedAt != nil {
+			continue
+		}
+		refreshed, err := auth.RefreshAccountTokenRecorded(ctx, w.Storage, name, false)
 		if err != nil {
-			logPrintf("[token-refresh] Error refreshing Hub active profile %s: %v", hubActive.Name, err)
+			logPrintf("[token-refresh] Error refreshing profile %s: %v", name, err)
 		} else if refreshed {
-			logPrintf("[token-refresh] Proactively refreshed Hub token for %s", hubActive.Name)
+			logPrintf("[token-refresh] Proactively refreshed token for %s", name)
 		}
 	}
 }
@@ -318,7 +324,7 @@ func (w *LogWatcher) RunForever(ctx context.Context, onMatch func(LogMatch)) err
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-tokenCheckTicker.C:
-			w.refreshActiveTokens(ctx)
+			w.refreshSavedTokens(ctx)
 		case <-primeTicker.C:
 			if w.AutoPrime {
 				w.checkAutoPrime(ctx)

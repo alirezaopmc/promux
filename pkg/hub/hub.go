@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"time"
 
 	"github.com/alirezaopmc/promux/internal/fsutil"
@@ -42,7 +43,21 @@ type RotateBothResult struct {
 	Hub *SwitchResult `json:"hub,omitempty"`
 }
 
-// StatusResult reports the current Hub active profile, live token sync status, and running daemons.
+// ProfileStatus describes one saved profile's local token health. It is computed from the vault
+// and state only; no network request is made.
+type ProfileStatus struct {
+	Name             string     `json:"name"`
+	Email            string     `json:"email,omitempty"`
+	PlanType         string     `json:"plan_type,omitempty"`
+	HubActive        bool       `json:"hub_active"`
+	AccessExpiry     string     `json:"access_expiry,omitempty"`
+	AccessExpired    bool       `json:"access_expired"`
+	RefreshRevokedAt *time.Time `json:"refresh_revoked_at,omitempty"`
+	TokenMissing     bool       `json:"token_missing,omitempty"`
+}
+
+// StatusResult reports the current Hub active profile, live token sync status, running daemons,
+// and the token health of every saved profile.
 type StatusResult struct {
 	HubActive    *string           `json:"hub_active"`
 	Email        string            `json:"email,omitempty"`
@@ -50,6 +65,41 @@ type StatusResult struct {
 	Sync         *auth.HubSyncInfo `json:"sync"`
 	Daemons      []DaemonInfo      `json:"daemons"`
 	HubTokenPath string            `json:"hub_token_path"`
+	Profiles     []ProfileStatus   `json:"profiles"`
+}
+
+func profileStatuses(store *storage.StorageEngine, state *models.State) []ProfileStatus {
+	names := make([]string, 0, len(state.Accounts))
+	for name := range state.Accounts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	out := make([]ProfileStatus, 0, len(names))
+	for _, name := range names {
+		acct := state.Accounts[name]
+		if acct == nil {
+			continue
+		}
+		ps := ProfileStatus{
+			Name:             name,
+			PlanType:         acct.PlanType,
+			HubActive:        state.HubActive != nil && *state.HubActive == name,
+			RefreshRevokedAt: acct.RefreshRevokedAt,
+		}
+		if acct.Email != nil {
+			ps.Email = *acct.Email
+		}
+		tokenData, err := auth.ReadTokenData(store.TokenPath(name))
+		if err != nil {
+			ps.TokenMissing = true
+		} else {
+			ps.AccessExpiry = auth.ExtractExpiry(tokenData)
+			ps.AccessExpired = auth.ExtractAccessToken(tokenData) == "" || auth.IsTokenExpired(tokenData, 0)
+		}
+		out = append(out, ps)
+	}
+	return out
 }
 
 // EnsureVaultTokenFresh checks the vaulted OAuth token for name and refreshes it if expired
@@ -579,5 +629,6 @@ func Status(store *storage.StorageEngine) (*StatusResult, error) {
 		Sync:         syncInfo,
 		Daemons:      daemons,
 		HubTokenPath: hubTokenPath,
+		Profiles:     profileStatuses(store, state),
 	}, nil
 }
