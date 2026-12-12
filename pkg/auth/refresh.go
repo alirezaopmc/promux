@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/alirezaopmc/promux/internal/fsutil"
+	"github.com/alirezaopmc/promux/internal/procutil"
 	"github.com/alirezaopmc/promux/pkg/config"
 	"github.com/alirezaopmc/promux/pkg/lock"
 	"github.com/alirezaopmc/promux/pkg/models"
@@ -307,7 +308,7 @@ func refreshActiveProfileWithAgy(ctx context.Context, agyPath, liveToken, tokenP
 		}
 	}
 
-	cmd := exec.CommandContext(ctx, agyPath, "models")
+	cmd := procutil.HeadlessCommandContext(ctx, agyPath, "models")
 	runOut, runErr := cmd.CombinedOutput()
 
 	newData, err := ReadTokenData(liveToken)
@@ -368,7 +369,7 @@ func refreshStandbyProfileWithAgy(ctx context.Context, agyPath, liveToken, token
 		return fmt.Errorf("failed to stage live token: %w", err)
 	}
 
-	cmd := exec.CommandContext(ctx, agyPath, "models")
+	cmd := procutil.HeadlessCommandContext(ctx, agyPath, "models")
 	runOut, runErr := cmd.CombinedOutput()
 
 	newData, err := ReadTokenData(liveToken)

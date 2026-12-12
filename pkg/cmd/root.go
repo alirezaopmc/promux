@@ -12,7 +12,7 @@ import (
 )
 
 var (
-	Version  = "1.2.1"
+	Version  = "1.2.2"
 	ToolName = "agy"
 	JSONOut  = false
 	Verbose  = false
